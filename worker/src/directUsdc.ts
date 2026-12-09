@@ -42,6 +42,17 @@ export interface DirectUsdcParams {
   createMerchantAta?: boolean;
   blockhash: string;
   lastValidBlockHeight: bigint;
+  /** When both are set the tx carries its own ComputeBudget (limit first, then price) so wallets keep it instead of adding their own. */
+  computeUnitLimit?: number;
+  computeUnitPriceMicroLamports?: bigint;
+}
+
+const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
+function cbIx(kind: 2 | 3, size: 4 | 8, value: bigint): Instruction {
+  const data = new Uint8Array(1 + size);
+  data[0] = kind;
+  for (let i = 0; i < size; i++) data[1 + i] = Number((value >> BigInt(8 * i)) & 0xffn);
+  return { programAddress: address(COMPUTE_BUDGET_PROGRAM), accounts: [], data };
 }
 
 export interface BuiltTx {
@@ -73,7 +84,11 @@ export async function buildDirectUsdcTx(p: DirectUsdcParams): Promise<BuiltTx> {
   });
   const transferWithRef: Instruction = { ...transfer, accounts: [...transfer.accounts, { address: reference, role: AccountRole.READONLY }] };
 
-  const ixs: Instruction[] = p.createMerchantAta === false ? [] : [createAta];
+  const ixs: Instruction[] = [];
+  if (p.computeUnitLimit !== undefined && p.computeUnitPriceMicroLamports !== undefined) {
+    ixs.push(cbIx(2, 4, BigInt(p.computeUnitLimit)), cbIx(3, 8, p.computeUnitPriceMicroLamports));
+  }
+  if (p.createMerchantAta !== false) ixs.push(createAta);
   if (p.memo !== null) ixs.push(getAddMemoInstruction({ memo: p.memo }, { programAddress: MEMO_PROGRAM }));
   ixs.push(transferWithRef);
 

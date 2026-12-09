@@ -26,6 +26,9 @@ class Simulation(val err: String?, val watchedAmount: Long?, val unitsConsumed: 
 
 class RpcException(message: String) : IllegalStateException(message)
 
+/** The blockhash can no longer land: the transaction was definitely NOT broadcast (or cannot ever land). Safe to discard and rebuild. */
+class BlockhashExpiredException(message: String) : IllegalStateException(message)
+
 interface Clock {
     fun nowMs(): Long
     suspend fun delay(ms: Long)
@@ -135,8 +138,15 @@ class PaymentCoordinator(
     /**
      * Asks the wallet to sign [v]. Refuses (wallet not called) when the fresh MAX input exceeds [approvedMaxInAtomic].
      * The signed message is re-verified and compared with the sent message; mismatch throws and the signature is dropped.
+     * The fee recomputed from the SIGNED message must equal [approvedPriorityFeeLamports] (default: the reviewed fee):
+     * a different or not computable fee throws, the signed bytes are dropped, nothing is sent and a new review is required.
      */
-    suspend fun sign(v: VerifiedPayment, wallet: WalletSigner, approvedMaxInAtomic: Long): SignedPayment {
+    suspend fun sign(
+        v: VerifiedPayment,
+        wallet: WalletSigner,
+        approvedMaxInAtomic: Long,
+        approvedPriorityFeeLamports: Long = v.priorityFeeLamports,
+    ): SignedPayment {
         if (v.swap != null) {
             val maxIn = checkNotNull(v.maxInAtomic)
             check(maxIn <= approvedMaxInAtomic) { "REFRESH REFUSED: MAX $maxIn > approved cap $approvedMaxInAtomic (price moved); nothing signed. Prepare again and re-review" }
@@ -160,6 +170,10 @@ class PaymentCoordinator(
             log("SIGNED REJECTED (not sent) sig=$sig ${e.message}")
             throw e
         }
+        if (priority != approvedPriorityFeeLamports) {
+            log("SIGNED REJECTED (not sent) sig=$sig fee $priority != reviewed $approvedPriorityFeeLamports")
+            throw PaymentVerifier.FeeChangedException(approvedPriorityFeeLamports, priority)
+        }
         return SignedPayment(signedTx, sig, priority, diff, clock.nowMs())
     }
 
@@ -169,7 +183,7 @@ class PaymentCoordinator(
     suspend fun send(signed: SignedPayment, lastValidBlockHeight: Long): String {
         val left0 = blocksLeft(lastValidBlockHeight)
         log("SEND blocksLeft=$left0")
-        check(left0 > 0) { "EXPIRED before send (blockhash too old by ${-left0} blocks): NOT sent, no funds spent. Prepare again." }
+        if (left0 <= 0) throw BlockhashExpiredException("EXPIRED before send (blockhash too old by ${-left0} blocks): NOT sent, no funds spent. Prepare again.")
         repeat(SEND_ATTEMPTS) { attempt ->
             try {
                 val got = rpc.send(signed.signedTx)
@@ -178,7 +192,7 @@ class PaymentCoordinator(
             } catch (e: RpcException) {
                 if (e.message?.contains("BlockhashNotFound") != true || attempt == SEND_ATTEMPTS - 1) throw e
                 val left = blocksLeft(lastValidBlockHeight)
-                check(left > 0) { "EXPIRED during send (blockhash too old): NOT landed, no funds spent. Prepare again." }
+                if (left <= 0) throw BlockhashExpiredException("EXPIRED during send (blockhash too old): NOT landed, no funds spent. Prepare again.")
                 log("SEND retry=${attempt + 1} BlockhashNotFound (RPC lag, $left blocks left); resending same signed tx")
                 clock.delay(SEND_RETRY_DELAY_MS)
             }

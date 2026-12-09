@@ -149,7 +149,7 @@ test('existing merchant ATA: no create instruction, review says exists, rent 0',
   const b = await (await route(post('/v1/payments/build', { invoiceId: inv.id, payer: PAYER, inputMint: DEVNET_USDC }), d)).json();
   assert.equal(b.reviewSummary.merchantAtaExists, true);
   assert.equal(b.reviewSummary.ataRentLamports, 0);
-  assert.equal(b.reviewSummary.instructionCount, 1); // transfer only (no memo, no ATA create)
+  assert.equal(b.reviewSummary.instructionCount, 3); // 2 ComputeBudget + transfer (no memo, no ATA create)
   const tx = getTransactionDecoder().decode(Buffer.from(b.transactionBase64, 'base64'));
   const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
   assert.ok(!msg.staticAccounts.includes('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'));
@@ -468,4 +468,63 @@ test('T007 changing deployment TTL default does not move stored invoices', async
   const again = await (await route(get(`/v1/invoices/${body.id}`), same)).json();
   assert.equal(again.expiresAt, body.expiresAt);
   assert.equal(again.amountAtomic, body.amountAtomic);
+});
+
+// ---------------------------------------------------------------------------------------
+// Direct path sets its own ComputeBudget so wallets keep it (no wallet-added fee, no second review)
+// ---------------------------------------------------------------------------------------
+const CB_PROGRAM = 'ComputeBudget111111111111111111111111111111';
+function decodeIxs(b64) {
+  const tx = getTransactionDecoder().decode(Buffer.from(b64, 'base64'));
+  const msg = getCompiledTransactionMessageDecoder().decode(tx.messageBytes);
+  return msg.instructions.map((ix) => ({ program: msg.staticAccounts[ix.programAddressIndex], data: Buffer.from(ix.data ?? []) }));
+}
+const le = (buf, off, n) => { let v = 0n; for (let i = 0; i < n; i++) v |= BigInt(buf[off + i]) << BigInt(8 * i); return v; };
+
+async function buildDirect(d) {
+  const { body: inv } = await mkInvoice(d);
+  const r = await route(post('/v1/payments/build', { invoiceId: inv.id, payer: PAYER, inputMint: DEVNET_USDC }), d);
+  return { status: r.status, b: await r.json() };
+}
+
+test('direct build: own ComputeBudget (limit then price) first, transfer still last, fee in review', async () => {
+  const d = deps();
+  const { status, b } = await buildDirect(d);
+  assert.equal(status, 200, JSON.stringify(b));
+  const ixs = decodeIxs(b.transactionBase64);
+  assert.equal(ixs[0].program, CB_PROGRAM); assert.equal(ixs[0].data[0], 2);
+  assert.equal(ixs[1].program, CB_PROGRAM); assert.equal(ixs[1].data[0], 3);
+  assert.equal(ixs.filter((x) => x.program === CB_PROGRAM).length, 2);
+  assert.equal(ixs[ixs.length - 1].program, 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+  const limit = le(ixs[0].data, 1, 4);
+  const price = le(ixs[1].data, 1, 8);
+  assert.equal(limit, BigInt(Math.ceil(19995 * 1.15) + 5000)); // simulated units + margin, not the 200k default
+  const fee = (limit * price + 999_999n) / 1_000_000n;
+  assert.equal(b.reviewSummary.computeUnitLimit, Number(limit));
+  assert.equal(b.reviewSummary.computeUnitPriceMicroLamports, price.toString());
+  assert.equal(b.reviewSummary.priorityFeeLamports, fee.toString());
+  assert.ok(fee > 0n && fee <= 5000n, `fee ${fee}`);
+});
+
+test('direct build: price follows recent prioritization fees (median), clamped to the fee ceiling', async () => {
+  const mk = (fees) => {
+    const d = deps();
+    const base = d.rpc.call;
+    d.rpc.call = async (n, m, p) => (m === 'getRecentPrioritizationFees' ? fees.map((f, i) => ({ slot: i, prioritizationFee: f })) : base(n, m, p));
+    return d;
+  };
+  const priceOf = async (d) => le(decodeIxs((await buildDirect(d)).b.transactionBase64)[1].data, 1, 8);
+  assert.equal(await priceOf(mk([100_000, 100_000, 100_000, 100_000, 100_000])), 100_000n);
+  const limit = BigInt(Math.ceil(19995 * 1.15) + 5000);
+  const high = await priceOf(mk([900_000_000, 900_000_000, 900_000_000]));
+  assert.ok((limit * high) / 1_000_000n <= 5000n, 'fee ceiling holds');
+  const low = await priceOf(mk([0, 0, 0, 0]));
+  assert.equal(low, 20_000n, 'floor when the network is quiet');
+});
+
+test('direct build: RPC fee lookup failure falls back to the floor, never blocks the payment', async () => {
+  const d = deps(); // fake RPC throws on getRecentPrioritizationFees
+  const { status, b } = await buildDirect(d);
+  assert.equal(status, 200);
+  assert.equal(le(decodeIxs(b.transactionBase64)[1].data, 1, 8), 20_000n);
 });

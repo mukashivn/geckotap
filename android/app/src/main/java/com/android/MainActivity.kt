@@ -17,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -46,15 +47,23 @@ class MainActivity : ComponentActivity() {
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 val receiveVm: ReceiveViewModel = viewModel()
                 val receive by receiveVm.state.collectAsStateWithLifecycle()
+                val payVm: PayViewModel = viewModel()
+                val pay by payVm.state.collectAsStateWithLifecycle()
                 var inReceive by rememberSaveable { mutableStateOf(false) }
+                var inPay by rememberSaveable { mutableStateOf(false) }
                 val network = if (state.mainnet) Network.MAINNET else Network.DEVNET
+                // A payment resumed after a restart or a foreground return must be visible.
+                LaunchedEffect(pay.stage) { if (pay.stage is PayStage.Working || pay.stage is PayStage.Done) inPay = true }
 
                 // Resume verification whenever the app returns to the foreground; stop while hidden.
                 val owner = LocalLifecycleOwner.current
                 DisposableEffect(owner, state.address) {
                     val obs = LifecycleEventObserver { _, e ->
                         val wallet = state.address
-                        if (e == Lifecycle.Event.ON_START && wallet != null) receiveVm.startPolling(wallet)
+                        if (e == Lifecycle.Event.ON_START && wallet != null) {
+                            receiveVm.startPolling(wallet)
+                            payVm.resume(wallet, network)
+                        }
                         if (e == Lifecycle.Event.ON_STOP) receiveVm.stopPolling()
                     }
                     owner.lifecycle.addObserver(obs)
@@ -76,6 +85,27 @@ class MainActivity : ComponentActivity() {
                             onBack = { receiveVm.clearError(); inReceive = false },
                             modifier = Modifier.padding(innerPadding),
                         )
+                    } else if (inPay) {
+                        val stage = pay.stage
+                        val back = { payVm.reset(); inPay = false }
+                        when (stage) {
+                            is PayStage.Input, is PayStage.Resolving, is PayStage.Request, is PayStage.Building -> PayScreen(
+                                stage = stage, error = pay.error, network = network, payer = wallet,
+                                onSubmit = { payVm.submitLink(it, network, wallet) },
+                                onConnect = { viewModel.connect(this) },
+                                onReview = { if (wallet != null) payVm.review(wallet, network) },
+                                onBack = back,
+                                modifier = Modifier.padding(innerPadding),
+                            )
+                            else -> ReviewScreen(
+                                stage = stage, network = network,
+                                onApprove = { if (wallet != null) payVm.approve(viewModel.walletSessions(this), wallet, network) },
+                                onCancel = { payVm.backToRequest(network, wallet) },
+                                onReview = { if (wallet != null) payVm.reviewAgain(wallet, network) else payVm.backToRequest(network, wallet) },
+                                onDone = back,
+                                modifier = Modifier.padding(innerPadding),
+                            )
+                        }
                     } else WalletScreen(
                         state = state,
                         onConnect = { viewModel.connect(this) },
@@ -91,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = { viewModel.disconnect() },
                         onOptions = { viewModel.paymentOptions() },
                         onReceive = { inReceive = true },
+                        onPay = { inPay = true },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -117,6 +148,7 @@ fun WalletScreen(
     onSwapUsdt: () -> Unit = {},
     onOptions: () -> Unit = {},
     onReceive: () -> Unit = {},
+    onPay: () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -143,6 +175,9 @@ fun WalletScreen(
             )
             Button(onClick = onReceive, enabled = !state.isLoading) {
                 Text("Receive: request USDC payment")
+            }
+            Button(onClick = onPay, enabled = !state.isLoading) {
+                Text("Pay: open a payment link")
             }
             Button(onClick = onSignMessage, enabled = !state.isLoading) {
                 Text("Sign message")

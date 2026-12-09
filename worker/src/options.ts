@@ -66,7 +66,7 @@ export async function paymentOptions(inv: Invoice, payer: string | null, market:
       estimatedInput = c.path === 'direct' ? (invUsdc).toFixed(c.decimals) : ((invUsdc * usdcPrice) / price).toFixed(c.decimals);
     }
     let payerBalanceAtomic: string | null = null;
-    if (balances) {
+    if (balances && !(inv.network !== 'mainnet' && c.path === 'swap')) {
       const b = balances.get(c.mint) ?? 0n;
       payerBalanceAtomic = b.toString();
       if (estimatedInput !== null) {
@@ -96,7 +96,18 @@ export async function paymentOptions(inv: Invoice, payer: string | null, market:
 
 async function payerBalances(inv: Invoice, payer: string, mints: string[], d: Deps): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>();
-  if (inv.network !== 'mainnet') return out; // only meaningful for mainnet candidates
+  if (inv.network !== 'mainnet') {
+    // Devnet: only the direct path is payable. Read the invoice's own (devnet) USDC balance and report it
+    // under the candidate key (market data uses the mainnet USDC mint). Swap candidates are mainnet-only.
+    try {
+      const r = await d.rpc.call(inv.network, 'getTokenAccountsByOwner', [payer, { mint: inv.mint }, { encoding: 'jsonParsed', commitment: 'confirmed' }]);
+      out.set(USDC_MINTS.mainnet.mint, r.value.reduce((s: bigint, a: any) => s + BigInt(a.account.data.parsed.info.tokenAmount.amount), 0n));
+    } catch (e) {
+      if (e instanceof ApiError) throw new ApiError(502, 'BALANCE_UNAVAILABLE', e.code);
+      throw e;
+    }
+    return out;
+  }
   try {
     const bal = await d.rpc.call('mainnet', 'getBalance', [payer, { commitment: 'confirmed' }]);
     out.set(NATIVE_MINT, BigInt(bal.value));

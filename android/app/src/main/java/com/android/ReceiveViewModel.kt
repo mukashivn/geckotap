@@ -35,7 +35,7 @@ data class ReceiveUiState(
 )
 
 class ReceiveViewModel(application: Application) : AndroidViewModel(application) {
-    private val journal = PaymentJournal(FileJournalStorage(File(application.noBackupFilesDir, "journal.json")))
+    private val journal = Journals.get(application)
     private val _state = MutableStateFlow(ReceiveUiState())
     val state: StateFlow<ReceiveUiState> = _state.asStateFlow()
     private var pollJob: Job? = null

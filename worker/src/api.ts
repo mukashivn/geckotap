@@ -6,7 +6,7 @@
 import { address, getAddressDecoder } from '@solana/kit';
 import { buildDirectUsdcTx, ata } from './directUsdc.ts';
 import { buildSwapUsdcTx, decodeLookupTable, preflightBalances, decodeJupiterExactOut, SwapPolicyError, NATIVE_MINT } from './swapUsdc.ts';
-import { encodeTransferRequest, formatAmount, isPubkey, USDC_MINTS, type Network } from './solanaPay.ts';
+import { encodeTransferRequest, formatAmount, isPubkey, parseTransferRequest, SolanaPayError, USDC_MINTS, type Network } from './solanaPay.ts';
 import { DuplicateReference, type Invoice, type Receipt, type Store } from './store.ts';
 import { verifyPaymentTx, type VerifyCode } from './verify.ts';
 import type { MarketService } from './market.ts';
@@ -223,7 +223,7 @@ export function invoiceView(inv: Invoice, d: Deps) {
   return {
     id: inv.id, network: inv.network, reference: inv.reference, recipient: inv.recipient, mint: inv.mint,
     amountAtomic: inv.amountAtomic.toString(), amount: formatAmount(inv.amountAtomic, usdc.decimals),
-    label: inv.label, memo: inv.memo,
+    label: inv.label, memo: inv.memo, origin: inv.origin ?? 'native',
     createdAt: new Date(inv.createdAt).toISOString(), expiresAt: new Date(inv.expiresAt).toISOString(), status,
     qr: encodeTransferRequest(
       { recipient: inv.recipient, mint: inv.mint, amountAtomic: inv.amountAtomic, reference: inv.reference, label: inv.label, message: null, memo: inv.memo },
@@ -232,13 +232,8 @@ export function invoiceView(inv: Invoice, d: Deps) {
   };
 }
 
-export async function createInvoice(body: any, d: Deps) {
-  if (typeof body !== 'object' || body === null) throw new ApiError(400, 'BAD_JSON');
-  const net = network(body.network, d);
-  const recipient = pubkey(body.recipient, 'recipient');
-  if (typeof body.amountAtomic !== 'string' || !/^[1-9][0-9]{0,19}$/.test(body.amountAtomic)) throw new ApiError(400, 'BAD_FIELD', 'amountAtomic');
-  const amountAtomic = BigInt(body.amountAtomic);
-  // Product range AND every deployment cap apply; the lowest maximum wins (a lower cap is never bypassed).
+/** Product range AND every deployment cap apply; the lowest maximum wins (a lower cap is never bypassed). */
+function assertAmountInRange(net: Network, amountAtomic: bigint, d: Deps) {
   let max = PRODUCT_MAX_ATOMIC;
   if (d.maxAmountAtomic < max) max = d.maxAmountAtomic;
   if (net === 'mainnet') {
@@ -248,6 +243,15 @@ export async function createInvoice(body: any, d: Deps) {
   if (amountAtomic < PRODUCT_MIN_ATOMIC || amountAtomic > max) {
     throw new ApiError(400, 'AMOUNT_LIMIT', { min: PRODUCT_MIN_ATOMIC.toString(), max: max.toString() });
   }
+}
+
+export async function createInvoice(body: any, d: Deps) {
+  if (typeof body !== 'object' || body === null) throw new ApiError(400, 'BAD_JSON');
+  const net = network(body.network, d);
+  const recipient = pubkey(body.recipient, 'recipient');
+  if (typeof body.amountAtomic !== 'string' || !/^[1-9][0-9]{0,19}$/.test(body.amountAtomic)) throw new ApiError(400, 'BAD_FIELD', 'amountAtomic');
+  const amountAtomic = BigInt(body.amountAtomic);
+  assertAmountInRange(net, amountAtomic, d);
   const label = text(body.label, 'label');
   const memo = text(body.memo, 'memo');
   const ttlMs = expiryMs(body.expirySeconds, d);
@@ -266,6 +270,57 @@ export async function createInvoice(body: any, d: Deps) {
     }
   }
   throw new ApiError(500, 'REFERENCE_COLLISION');
+}
+
+const URI_MAX = 1024;
+
+/** Imported terms must equal the stored invoice exactly (network, recipient, mint, amount, memo). Never substitute either side. */
+function sameTerms(inv: Invoice, net: Network, r: { recipient: string; mint: string; amountAtomic: bigint; memo: string | null }): boolean {
+  return inv.network === net && inv.recipient === r.recipient && inv.mint === r.mint && inv.amountAtomic === r.amountAtomic && inv.memo === r.memo;
+}
+
+/**
+ * T013: camera, paste and external links converge here after local parsing. The Worker parses the URI on its own,
+ * never fetches it, and never claims the external merchant is verified. Idempotent per reference; retries never extend expiry.
+ */
+export async function resolveInvoice(body: any, d: Deps): Promise<{ status: number; view: ReturnType<typeof invoiceView> }> {
+  if (typeof body !== 'object' || body === null) throw new ApiError(400, 'BAD_JSON');
+  const net = network(body.network, d);
+  if (typeof body.uri !== 'string' || body.uri.length === 0 || body.uri.length > URI_MAX) throw new ApiError(400, 'BAD_FIELD', 'uri');
+  let req;
+  try {
+    req = parseTransferRequest(body.uri, net);
+  } catch (e) {
+    if (e instanceof SolanaPayError) throw new ApiError(400, e.code);
+    throw e;
+  }
+  const label = text(req.label, 'label');
+  const memo = text(req.memo, 'memo');
+  const terms = { recipient: req.recipient, mint: req.mint, amountAtomic: req.amountAtomic, memo };
+
+  const existing = await d.store.getInvoiceByReference(req.reference);
+  if (existing) {
+    if (!sameTerms(existing, net, terms)) throw new ApiError(409, 'TERMS_MISMATCH');
+    return { status: 200, view: invoiceView(existing, d) };
+  }
+
+  assertAmountInRange(net, req.amountAtomic, d);
+  const now = d.now();
+  const inv: Invoice = {
+    id: hexId(d), network: net, reference: req.reference, recipient: req.recipient, mint: req.mint, amountAtomic: req.amountAtomic,
+    label, memo, createdAt: now, expiresAt: now + expiryMs(undefined, d), status: 'OPEN', origin: 'external',
+  };
+  try {
+    await d.store.insertInvoice(inv);
+    return { status: 201, view: invoiceView(inv, d) };
+  } catch (e) {
+    if (!(e instanceof DuplicateReference)) throw e;
+  }
+  // Lost a concurrent insert: reread and compare, never overwrite.
+  const winner = await d.store.getInvoiceByReference(req.reference);
+  if (!winner) throw new ApiError(500, 'REFERENCE_COLLISION');
+  if (!sameTerms(winner, net, terms)) throw new ApiError(409, 'TERMS_MISMATCH');
+  return { status: 200, view: invoiceView(winner, d) };
 }
 
 export async function getInvoice(id: string, d: Deps) {
@@ -304,19 +359,26 @@ export async function buildPayment(body: any, d: Deps) {
     ? await d.rpc.call<number>(inv.network, 'getMinimumBalanceForRentExemption', [165])
     : 0;
 
-  const built = await buildDirectUsdcTx({
+  const base = {
     payer, recipient: inv.recipient, mint: inv.mint, decimals: usdc.decimals, amountAtomic: inv.amountAtomic,
     reference: inv.reference, memo: inv.memo, createMerchantAta: merchantInfo.value === null,
     blockhash: bh.value.blockhash, lastValidBlockHeight: BigInt(bh.value.lastValidBlockHeight),
-  });
-
-  // Fail closed: never hand out a tx that does not simulate cleanly.
-  const sim = await d.rpc.call(inv.network, 'simulateTransaction', [built.transactionBase64, {
+  };
+  const simulateDirect = async (b64: string) => (await d.rpc.call(inv.network, 'simulateTransaction', [b64, {
     encoding: 'base64', sigVerify: false, replaceRecentBlockhash: false, commitment: 'confirmed',
-  }]);
-  if (sim.value.err !== null) {
-    throw new ApiError(422, 'SIMULATION_FAILED', { err: sim.value.err, logs: (sim.value.logs ?? []).slice(-6) });
-  }
+  }])).value;
+  const failSim = (s: any): never => { throw new ApiError(422, 'SIMULATION_FAILED', { err: s.err, logs: (s.logs ?? []).slice(-6) }); };
+
+  // Own ComputeBudget so wallets keep our fee instead of adding theirs: size the limit from a simulation, price from recent network fees.
+  // Fail closed: never hand out a tx that does not simulate cleanly.
+  let sim = await simulateDirect((await buildDirectUsdcTx({ ...base, computeUnitLimit: DIRECT_SIM_CU_LIMIT, computeUnitPriceMicroLamports: 0n })).transactionBase64);
+  if (sim.err !== null) failSim(sim);
+  const computeUnitLimit = Math.ceil((sim.unitsConsumed ?? 200_000) * 1.15) + 5000;
+  const price = await directUnitPrice(inv.network, [payerAta, merchantAta], computeUnitLimit, d);
+  const built = await buildDirectUsdcTx({ ...base, computeUnitLimit, computeUnitPriceMicroLamports: price });
+  sim = await simulateDirect(built.transactionBase64);
+  if (sim.err !== null) failSim(sim);
+  const priorityFeeLamports = (BigInt(computeUnitLimit) * price + 999_999n) / 1_000_000n;
 
   const attemptId = hexId(d);
   await d.store.insertAttempt({
@@ -335,10 +397,31 @@ export async function buildPayment(body: any, d: Deps) {
       merchantAtaExists: merchantInfo.value !== null,
       amountAtomic: inv.amountAtomic.toString(), amount: formatAmount(inv.amountAtomic, usdc.decimals),
       reference: inv.reference, memo: inv.memo, createMerchantAta: merchantInfo.value === null, ataRentLamports, baseFeeLamports: 5000,
-      unitsConsumed: sim.value.unitsConsumed ?? null, sizeBytes: built.sizeBytes, instructionCount: built.instructionCount,
+      unitsConsumed: sim.unitsConsumed ?? null, sizeBytes: built.sizeBytes, instructionCount: built.instructionCount,
+      computeUnitLimit, computeUnitPriceMicroLamports: price.toString(), priorityFeeLamports: priorityFeeLamports.toString(),
     },
     expiresAt: new Date(inv.expiresAt).toISOString(),
   };
+}
+
+// --- Direct path priority fee -------------------------------------------------------------------------------------
+const DIRECT_SIM_CU_LIMIT = 400_000;
+const DIRECT_PRICE_FLOOR_MICROLAMPORTS = 20_000n;      // same floor as the swap path
+const DIRECT_FEE_CEILING_LAMPORTS = 5_000n;            // priority fee never exceeds the base fee; Android caps at 10_000
+
+/** Median of recent per-CU prices for the accounts we write to, floored and clamped so the whole priority fee stays <= the ceiling. */
+async function directUnitPrice(network: Network, accounts: string[], limit: number, d: Deps): Promise<bigint> {
+  let observed = 0n;
+  try {
+    const rows = await d.rpc.call<Array<{ prioritizationFee: number }>>(network, 'getRecentPrioritizationFees', [accounts]);
+    const fees = rows.map((r) => BigInt(Math.max(0, Math.floor(Number(r.prioritizationFee))))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (fees.length > 0) observed = fees[Math.floor(fees.length / 2)];
+  } catch {
+    // Fee data is advisory: fall back to the floor, never block a payment on it.
+  }
+  const ceiling = (DIRECT_FEE_CEILING_LAMPORTS * 1_000_000n) / BigInt(limit);
+  const wanted = observed > DIRECT_PRICE_FLOOR_MICROLAMPORTS ? observed : DIRECT_PRICE_FLOOR_MICROLAMPORTS;
+  return wanted > ceiling ? ceiling : wanted;
 }
 
 // --- Stage C: pay with another token, merchant still receives exactly A USDC -----------
@@ -453,6 +536,10 @@ export async function route(req: Request, d: Deps): Promise<Response> {
     }
     if (req.method === 'GET' && p === '/health') return Response.json({ status: 'ok' });
     if (req.method === 'POST' && p === '/v1/invoices') return Response.json(await createInvoice(await json(req, d), d), { status: 201 });
+    if (req.method === 'POST' && p === '/v1/invoices/resolve') {
+      const r = await resolveInvoice(await json(req, d), d);
+      return Response.json(r.view, { status: r.status });
+    }
     if (req.method === 'GET' && p.startsWith('/v1/invoices/')) return Response.json(await getInvoice(p.slice('/v1/invoices/'.length), d));
     if (req.method === 'POST' && p === '/v1/payments/build') return Response.json(await buildPayment(await json(req, d), d));
     if (req.method === 'POST' && p === '/v1/payments/verify') return Response.json(await verifyPayment(await json(req, d), d));

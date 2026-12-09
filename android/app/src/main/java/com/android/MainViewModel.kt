@@ -113,6 +113,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * T015: one wallet session per approval. The wallet only signs; the app builds, verifies, simulates and sends.
+     * Building happens INSIDE the session, right before each sign request, so the blockhash is fresh.
+     * Fails closed if the wallet returns another account than the one reviewed.
+     */
+    fun walletSessions(host: ComponentActivity): WalletSessions = object : WalletSessions {
+        override suspend fun <T> withSigner(payer: String, block: suspend (WalletSigner) -> T): T =
+            withWalletSession(host, payer) {
+                seekerConnect.transact(host) { auth ->
+                    val acct = auth.accounts.firstOrNull()?.address
+                    check(acct == payer) { "Wallet account changed ($acct != $payer)" }
+                    block(WalletSigner { signTransactions(listOf(it)).single() })
+                }
+            }
+    }
+
     fun capabilities(host: ComponentActivity) = host.lifecycleScope.launch {
         perform {
             val caps = withWalletSession(host, _uiState.value.address) { seekerConnect.transact(host) { _ -> getCapabilities() } }

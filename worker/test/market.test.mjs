@@ -227,3 +227,23 @@ test('T22 devnet invoice: swap candidates ineligible (mainnet only), direct flag
   assert.ok(b.options[0].flags.includes('MARKET_DATA_MAINNET_ONLY'));
   assert.ok(b.options.filter((o) => o.path === 'swap').every((o) => o.reasons.includes('SWAP_MAINNET_ONLY')));
 });
+
+test('T22 devnet invoice with payer: direct USDC balance read from devnet USDC mint', async () => {
+  const DEV_USDC = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
+  const calls = [];
+  const rpc = { async call(network, method, params) {
+    calls.push({ network, method, mint: params[1] && params[1].mint });
+    if (method === 'getTokenAccountsByOwner' && network === 'devnet' && params[1].mint === DEV_USDC) {
+      return { value: [{ account: { data: { parsed: { info: { tokenAmount: { amount: '23331000' } } } } } }] };
+    }
+    if (method === 'getTokenAccountsByOwner') return { value: [] };
+    throw new Error(method);
+  } };
+  const d = deps(fakeCg(), undefined, { rpc });
+  const inv = await (await route(post('/v1/invoices', { network: 'devnet', recipient: MERCHANT, amountAtomic: '100000' }), d)).json();
+  const b = await (await route(post('/v1/options', { invoiceId: inv.id, payer: PAYER }), d)).json();
+  const usdc = b.options.find((o) => o.symbol === 'USDC');
+  assert.equal(usdc.payerBalanceAtomic, '23331000');
+  assert.equal(usdc.eligible, true);
+  assert.ok(calls.every((c) => c.network === 'devnet'), 'no mainnet RPC for a devnet invoice');
+});

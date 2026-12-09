@@ -2,6 +2,8 @@
 import type { Network } from './solanaPay.ts';
 
 export type InvoiceStatus = 'OPEN' | 'PENDING' | 'CONFIRMED' | 'FINALIZED' | 'EXPIRED';
+/** native = created by a GeckoTap merchant; external = imported from a Solana Pay link (merchant identity not verified). Absent = native (pre-0002 rows). */
+export type InvoiceOrigin = 'native' | 'external';
 
 export interface Invoice {
   id: string;
@@ -15,6 +17,7 @@ export interface Invoice {
   createdAt: number;
   expiresAt: number;
   status: InvoiceStatus;
+  origin?: InvoiceOrigin;
 }
 
 export interface Attempt {
@@ -111,6 +114,7 @@ export interface D1Like { prepare(sql: string): D1Stmt; }
 interface InvoiceRow {
   id: string; network: Network; reference: string; recipient: string; mint: string; amount_atomic: string;
   label: string | null; memo: string | null; created_at: number; expires_at: number; status: InvoiceStatus;
+  origin?: InvoiceOrigin | null;
 }
 
 export class D1Store implements Store {
@@ -119,8 +123,8 @@ export class D1Store implements Store {
   async insertInvoice(i: Invoice) {
     try {
       await this.db.prepare(
-        'INSERT INTO invoices (id, network, reference, recipient, mint, amount_atomic, label, memo, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).bind(i.id, i.network, i.reference, i.recipient, i.mint, i.amountAtomic.toString(), i.label, i.memo, i.createdAt, i.expiresAt, i.status).run();
+        'INSERT INTO invoices (id, network, reference, recipient, mint, amount_atomic, label, memo, created_at, expires_at, status, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(i.id, i.network, i.reference, i.recipient, i.mint, i.amountAtomic.toString(), i.label, i.memo, i.createdAt, i.expiresAt, i.status, i.origin ?? 'native').run();
     } catch (e) {
       if (String(e).includes('UNIQUE') && String(e).includes('reference')) throw new DuplicateReference();
       throw e;
@@ -179,6 +183,6 @@ function rowToInvoice(r: InvoiceRow | null): Invoice | null {
   return {
     id: r.id, network: r.network, reference: r.reference, recipient: r.recipient, mint: r.mint,
     amountAtomic: BigInt(r.amount_atomic), label: r.label, memo: r.memo,
-    createdAt: r.created_at, expiresAt: r.expires_at, status: r.status,
+    createdAt: r.created_at, expiresAt: r.expires_at, status: r.status, origin: r.origin ?? 'native',
   };
 }

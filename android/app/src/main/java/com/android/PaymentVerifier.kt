@@ -20,8 +20,37 @@ object PaymentVerifier {
     /** Upper bound for wallet-added priority fee (lamports). Phantom observed: 75,000. */
     const val MAX_PRIORITY_FEE_LAMPORTS = 1_000_000L
 
-    class VerificationException(val code: String, detail: String? = null) :
+    /** Wallet-only tail (ADR-005): Lighthouse guard asserts appended AFTER our last instruction. */
+    const val LIGHTHOUSE = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95"
+    const val MAX_LIGHTHOUSE = 4
+
+    /** Base network fee for the single payer signature. */
+    const val BASE_FEE_LAMPORTS = 5_000L
+
+    open class VerificationException(val code: String, detail: String? = null) :
         IllegalStateException(if (detail == null) code else "$code: $detail")
+
+    /** Wallet-signed message has a priority fee different from the reviewed one: signed bytes are discarded, nothing is sent, a new review is required. */
+    class FeeChangedException(val reviewedLamports: Long, val observedLamports: Long) :
+        VerificationException("FEE_CHANGED", "reviewed $reviewedLamports != signed $observedLamports lamports")
+
+    /**
+     * Number of trailing Lighthouse instructions (0 if none), static keys only. Throws if Lighthouse appears anywhere else,
+     * more than [MAX_LIGHTHOUSE] trail, or (when [payerAccounts] != null) an assert touches an account that is not the payer's.
+     */
+    internal fun lighthouseTail(d: MessageDecoder.Decoded, keys: List<String>, payerAccounts: Set<String>?): Int {
+        val ixs = d.instructions
+        val isLh = ixs.map { keys.getOrNull(it.programIdIndex) == LIGHTHOUSE }
+        var k = 0
+        while (k < ixs.size && isLh[ixs.size - 1 - k]) k++
+        if (isLh.subList(0, ixs.size - k).any { it }) fail("LIGHTHOUSE_POLICY", "not trailing")
+        if (k > MAX_LIGHTHOUSE) fail("LIGHTHOUSE_POLICY", "count $k")
+        if (payerAccounts != null) for (ix in ixs.takeLast(k)) {
+            val a = ix.accountIndexes.map { keys.getOrNull(it) ?: fail("MALFORMED", "account index $it") }
+            if (a.isEmpty() || a.any { it !in payerAccounts }) fail("LIGHTHOUSE_POLICY", "accounts")
+        }
+        return k
+    }
 
     data class Expected(
         val payer: String,
@@ -58,16 +87,19 @@ object PaymentVerifier {
         fun writable(i: Int) = if (i < h.numRequiredSignatures) i < h.numRequiredSignatures - h.numReadonlySigned else i < n - h.numReadonlyUnsigned
         fun key(i: Int) = keys.getOrNull(i) ?: fail("MALFORMED", "account index $i")
 
+        // Wallet-only trailing Lighthouse asserts on the payer's own accounts are ignored by the policy below.
+        val payerAta = associatedTokenAddress(e.payer, e.mint)
+        val ixs = d.instructions.dropLast(lighthouseTail(d, keys, setOf(e.payer, payerAta)))
+
         // Classify instructions; only four programs are acceptable.
-        val programs = d.instructions.map { key(it.programIdIndex) }
+        val programs = ixs.map { key(it.programIdIndex) }
         programs.forEach { if (it !in setOf(TOKEN_PROGRAM, ATA_PROGRAM, MEMO_PROGRAM, COMPUTE_BUDGET_PROGRAM)) fail("PROGRAM_NOT_ALLOWED", it) }
         val tokenIdx = programs.indices.filter { programs[it] == TOKEN_PROGRAM }
-        if (tokenIdx.size != 1 || tokenIdx[0] != d.instructions.lastIndex) fail("UNEXPECTED_TOKEN_INSTRUCTION", "token ix at $tokenIdx")
+        if (tokenIdx.size != 1 || tokenIdx[0] != ixs.lastIndex) fail("UNEXPECTED_TOKEN_INSTRUCTION", "token ix at $tokenIdx")
 
         // Final TransferChecked: payer ATA -> merchant ATA, exact amount, reference read-only.
-        val payerAta = associatedTokenAddress(e.payer, e.mint)
         val merchantAta = associatedTokenAddress(e.recipient, e.mint)
-        val t = d.instructions.last()
+        val t = ixs.last()
         if (t.data.size != 10 || t.data[0].toInt() != 12) fail("UNEXPECTED_TOKEN_INSTRUCTION", "not TransferChecked")
         val acc = t.accountIndexes.map(::key)
         if (acc.size < 4) fail("MALFORMED", "TransferChecked accounts")
@@ -88,8 +120,8 @@ object PaymentVerifier {
         if (e.memo == null) {
             if (memoIdx.isNotEmpty()) fail("UNEXPECTED_MEMO")
         } else {
-            if (memoIdx != listOf(d.instructions.lastIndex - 1)) fail("MEMO_MISMATCH", "position")
-            val m = d.instructions[memoIdx[0]]
+            if (memoIdx != listOf(ixs.lastIndex - 1)) fail("MEMO_MISMATCH", "position")
+            val m = ixs[memoIdx[0]]
             if (m.accountIndexes.isNotEmpty() || !m.data.contentEquals(e.memo.encodeToByteArray())) fail("MEMO_MISMATCH")
         }
 
@@ -97,7 +129,7 @@ object PaymentVerifier {
         val ataIdx = programs.indices.filter { programs[it] == ATA_PROGRAM }
         if (ataIdx.size > 1) fail("ATA_CREATE_MISMATCH", "multiple")
         ataIdx.firstOrNull()?.let { i ->
-            val ix = d.instructions[i]
+            val ix = ixs[i]
             val a = ix.accountIndexes.map(::key)
             if (!ix.data.contentEquals(byteArrayOf(1)) || a != listOf(e.payer, merchantAta, e.recipient, e.mint, SYSTEM_PROGRAM, TOKEN_PROGRAM)) {
                 fail("ATA_CREATE_MISMATCH")
@@ -108,7 +140,7 @@ object PaymentVerifier {
         var cuLimit: Long? = null
         var cuPrice: Long? = null
         programs.indices.filter { programs[it] == COMPUTE_BUDGET_PROGRAM }.forEach { i ->
-            val ix = d.instructions[i]
+            val ix = ixs[i]
             if (ix.accountIndexes.isNotEmpty() || ix.data.isEmpty()) fail("COMPUTE_BUDGET_POLICY")
             fun le(off: Int, len: Int) = (0 until len).fold(0L) { a, k -> a or ((ix.data[off + k].toLong() and 0xFF) shl (8 * k)) }
             when {
@@ -131,14 +163,16 @@ object PaymentVerifier {
     }
 
     /**
-     * Wallet may only add ComputeBudget instructions; everything else must be identical
-     * to what was approved (same blockhash, same non-ComputeBudget instructions).
+     * Wallet may only add/replace ComputeBudget instructions and append <= [MAX_LIGHTHOUSE] trailing Lighthouse asserts
+     * (their accounts are re-checked by [verify]); everything else must be identical to what was approved
+     * (same blockhash, same non-ComputeBudget instructions).
      */
     fun checkSignedAgainstSent(sent: ByteArray, signed: ByteArray, b58: (ByteArray) -> String): List<String> {
         val a = MessageDecoder.decode(sent)
         val b = MessageDecoder.decode(signed)
         if (!a.recentBlockhash.contentEquals(b.recentBlockhash)) fail("SIGNED_TX_CHANGED", "blockhash")
         fun core(d: MessageDecoder.Decoded) = d.instructions
+            .dropLast(lighthouseTail(d, d.staticKeys.map(b58), null))
             .filter { b58(d.staticKeys[it.programIdIndex]) != COMPUTE_BUDGET_PROGRAM }
             .map { ix -> Triple(b58(d.staticKeys[ix.programIdIndex]), ix.accountIndexes.map { b58(d.staticKeys[it]) }, ix.data.toList()) }
         if (core(a) != core(b)) fail("SIGNED_TX_CHANGED", "instructions")
