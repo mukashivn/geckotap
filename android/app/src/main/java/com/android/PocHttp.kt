@@ -13,12 +13,11 @@ object PocHttp {
     const val WORKER = "http://127.0.0.1:8787"
 
     /**
-     * Phone RPC: android/poc-rpc.properties (GECKOTAP_*_RPC_URL, debug only) or the public node.
-     * Public RPC is fine for phone traffic (the 403 block applies to Worker egress only). The URL may
-     * carry an API key: never log it; use [rpcLabel] for display.
+     * Phone RPC: public, credential-free Solana nodes only (the 403 block applies to Worker egress, not
+     * phone traffic). No provider key may be compiled into the app (FR-026, Constitution V).
      */
-    val DEVNET_RPC: String = BuildConfig.DEVNET_RPC_URL.ifBlank { "https://api.devnet.solana.com" }
-    val MAINNET_RPC: String = BuildConfig.MAINNET_RPC_URL.ifBlank { "https://api.mainnet-beta.solana.com" }
+    const val DEVNET_RPC: String = "https://api.devnet.solana.com"
+    const val MAINNET_RPC: String = "https://api.mainnet-beta.solana.com"
 
     fun rpcLabel(url: String): String = when (url) {
         "https://api.devnet.solana.com", "https://api.mainnet-beta.solana.com" -> "public"

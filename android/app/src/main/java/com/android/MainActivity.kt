@@ -48,17 +48,11 @@ class MainActivity : ComponentActivity() {
                         onPrepare = { viewModel.preparePayment() },
                         onApprove = { viewModel.approveAndPay(this) },
                         onCancel = { viewModel.cancelPayment() },
-                        onDuplicate = { viewModel.prepareDuplicatePayment() },
                         onToggleNetwork = { viewModel.toggleNetwork() },
                         onSwapSol = { viewModel.prepareMainnetSwap("So11111111111111111111111111111111111111112", "SOL", 9) },
                         onSwapUsdt = { viewModel.prepareMainnetSwap("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "USDT", 6) },
                         onDisconnect = { viewModel.disconnect() },
                         onOptions = { viewModel.paymentOptions() },
-                        onD2 = { viewModel.diagnosticSignAndSend(this) },
-                        onD3 = { viewModel.diagnosticVariant(this, "noMemoRef") },
-                        onD4 = { viewModel.diagnosticVariant(this, "noTransfer") },
-                        onD5 = { viewModel.diagnosticVariant(this, "noRef") },
-                        onD6 = { viewModel.diagnosticVariant(this, "noMemo") },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -80,16 +74,10 @@ fun WalletScreen(
     onPrepare: () -> Unit = {},
     onApprove: () -> Unit = {},
     onCancel: () -> Unit = {},
-    onDuplicate: () -> Unit = {},
     onToggleNetwork: () -> Unit = {},
     onSwapSol: () -> Unit = {},
     onSwapUsdt: () -> Unit = {},
     onOptions: () -> Unit = {},
-    onD2: () -> Unit = {},
-    onD3: () -> Unit = {},
-    onD4: () -> Unit = {},
-    onD5: () -> Unit = {},
-    onD6: () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -133,45 +121,15 @@ fun WalletScreen(
                 Button(onClick = onSwapUsdt, enabled = !state.isLoading && state.pendingReview == null) {
                     Text("C5: Prepare 0.1 USDC paid with USDT (mainnet)")
                 }
-                Text(
-                    text = "Diagnostics (sign-only, app never sends; CANCEL in wallet):",
-                    style = MaterialTheme.typography.bodySmall,
-                    textAlign = TextAlign.Center,
-                )
-                OutlinedButton(onClick = onD3, enabled = !state.isLoading && state.pendingReview == null) {
-                    Text("D3: SOL swap + transfer, NO memo/ref")
-                }
-                OutlinedButton(onClick = onD4, enabled = !state.isLoading && state.pendingReview == null) {
-                    Text("D4: SOL swap only, NO transfer")
-                }
-                OutlinedButton(onClick = onD5, enabled = !state.isLoading && state.pendingReview == null) {
-                    Text("D5: swap + transfer + memo, NO ref")
-                }
-                OutlinedButton(onClick = onD6, enabled = !state.isLoading && state.pendingReview == null) {
-                    Text("D6: swap + transfer + ref, NO memo")
-                }
             } else {
                 Button(onClick = onPrepare, enabled = !state.isLoading && state.pendingReview == null) {
                     Text("B4: Prepare devnet payment 0.1 USDC")
-                }
-                OutlinedButton(onClick = onDuplicate, enabled = !state.isLoading && state.pendingReview == null) {
-                    Text("T19: Pay same invoice again")
                 }
             }
             state.pendingReview?.let { review ->
                 Text(text = review, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
                 Button(onClick = onApprove, enabled = !state.isLoading) {
                     Text(if (state.mainnet) "Approve & pay (MAINNET, real funds)" else "Approve & pay (devnet)")
-                }
-                if (state.mainnet) {
-                    Text(
-                        text = "D2 diagnostic: wallet signs AND SENDS immediately (app cannot re-verify before broadcast). For the test, CANCEL in the wallet.",
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Center,
-                    )
-                    OutlinedButton(onClick = onD2, enabled = !state.isLoading) {
-                        Text("D2 DIAGNOSTIC: signAndSend (CANCEL IN WALLET)")
-                    }
                 }
                 OutlinedButton(onClick = onCancel, enabled = !state.isLoading) {
                     Text("Cancel")

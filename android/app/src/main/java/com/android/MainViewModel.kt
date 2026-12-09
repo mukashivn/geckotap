@@ -141,31 +141,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).getString("qr")
             Log.i(TAG, "QR=$qr")
             val req = SolanaPay.parse(qr, SolanaPay.Network.DEVNET)
-            buildAndReview(req, payer, JSONObject().put("reference", req.reference), duplicateTest = false)
+            buildAndReview(req, payer, JSONObject().put("reference", req.reference))
             null
         }
     }
 
-    /**
-     * T19 (devnet POC only): build a SECOND payment for the last invoice (same reference) so the
-     * Worker reconciler can be tested with a real duplicate. Needs POC_DEVNET_DUPLICATE_TEST=1 on
-     * the Worker; production never re-opens a paid invoice.
-     */
-    fun prepareDuplicatePayment() = viewModelScope.launch {
-        perform {
-            pending = null
-            _uiState.update { it.copy(pendingReview = null) }
-            check(!_uiState.value.mainnet) { "T19 is devnet only" }
-            val payer = checkNotNull(_uiState.value.address) { "connect wallet first" }
-            val (req, invoiceId) = checkNotNull(lastInvoice) { "pay an invoice first" }
-            buildAndReview(req, payer, JSONObject().put("invoiceId", invoiceId).put("duplicateTest", true), duplicateTest = true)
-            null
-        }
-    }
-
-    private var lastInvoice: Pair<SolanaPay.TransferRequest, String>? = null
-
-    private suspend fun buildAndReview(req: SolanaPay.TransferRequest, payer: String, target: JSONObject, duplicateTest: Boolean) {
+    private suspend fun buildAndReview(req: SolanaPay.TransferRequest, payer: String, target: JSONObject) {
         val usdc = SolanaPay.USDC.getValue(SolanaPay.Network.DEVNET)
         val built = PocHttp.post(
             "${PocHttp.WORKER}/v1/payments/build",
@@ -185,8 +166,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pending = PendingPayment(req, expected, tx, built.getString("lastValidBlockHeight").toLong(), invoiceId)
         val ataLine = if (s.createsMerchantAta) "merchant USDC account: will be created, rent $rent lamports (paid by you)"
         else "merchant USDC account: exists (no rent)"
-        val review = (if (duplicateTest) "!! T19 DUPLICATE TEST: this invoice is already paid !!\n" else "") +
-            "REVIEW (devnet, verified locally against QR)\n" +
+        val review = "REVIEW (devnet, verified locally against QR)\n" +
             "Pay ${SolanaPay.formatAmount(req.amountAtomic, usdc.decimals)} USDC to ${req.recipient.take(4)}…${req.recipient.takeLast(4)}\n" +
             "label=${req.label} memo=${req.memo} ref=${req.reference.take(6)}…\n" +
             "$ataLine\nbase fee 5000 lamports (wallet may add priority fee)\n" +
@@ -417,102 +397,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(TAG, "SENT sig=$sig network=${if (p.mainnet) "mainnet" else "devnet"}")
             val status = awaitConfirmation(sig, p.lastValidBlockHeight, p.rpcUrl)
             Log.i(TAG, "STATUS sig=$sig $status")
-            if (!p.mainnet) lastInvoice = p.request to p.invoiceId
             val worker = workerVerify(p.invoiceId, sig)
             "$worker\n" +
                 "chain status (RPC, informational): $status\n" +
                 "sig=$sig\npriorityFee=$priorityFee lamports\nhttps://explorer.solana.com/tx/$sig${if (p.mainnet) "" else "?cluster=devnet"}"
-        }
-    }
-
-    /**
-     * D2 DIAGNOSTIC (temporary): same verified swap tx, but requested via MWA signAndSendTransactions
-     * instead of signTransactions, to learn whether Phantom's "request blocked" depends on the sign-only
-     * method. Expected test action: owner CANCELS in the wallet. If the owner signs, Phantom itself
-     * broadcasts (no app re-verify of the signed bytes before broadcast); app then polls and asks the Worker.
-     */
-    fun diagnosticSignAndSend(host: ComponentActivity) = host.lifecycleScope.launch {
-        val approved = pending ?: return@launch
-        if (approved.swap == null || !approved.mainnet) { _uiState.update { it.copy(message = "D2 needs a prepared mainnet swap review") }; return@launch }
-        perform {
-            pending = null
-            _uiState.update { it.copy(pendingReview = null) }
-            val (p, sigBytes) = withWalletSession(host, approved.expected.payer) {
-                seekerConnect.transact(host) { auth ->
-                    val acct = auth.accounts.firstOrNull()?.address
-                    check(acct == approved.expected.payer) { "Wallet account changed ($acct != ${approved.expected.payer})" }
-                    val fresh = refreshSwap(approved, 1)
-                    Log.i(TAG, "D2 request sent to wallet (signAndSendTransactions) invoice=${fresh.invoiceId.take(8)}")
-                    val t0 = System.currentTimeMillis()
-                    val out = try {
-                        signAndSendTransactions(
-                            listOf(fresh.unsignedTx),
-                            com.solanamobile.seekerconnect.SeekerSignAndSendOptions(null, "confirmed", false, null, null),
-                        )
-                    } catch (e: SeekerConnectException) {
-                        Log.i(TAG, "D2 wallet returned ${e.code} after ${System.currentTimeMillis() - t0} ms: ${e.message}")
-                        throw e
-                    }
-                    Log.i(TAG, "D2 wallet returned ${out.size} signature(s) after ${System.currentTimeMillis() - t0} ms (BROADCAST BY WALLET)")
-                    fresh to out.single()
-                }
-            }
-            val sig = b58(sigBytes)
-            Log.i(TAG, "D2 SENT_BY_WALLET sig=$sig")
-            val status = awaitConfirmation(sig, p.lastValidBlockHeight, p.rpcUrl)
-            Log.i(TAG, "D2 STATUS sig=$sig $status")
-            val worker = workerVerify(p.invoiceId, sig)
-            "D2: wallet signed AND broadcast.\n$worker\nchain status (RPC, informational): $status\nsig=$sig\nhttps://explorer.solana.com/tx/$sig"
-        }
-    }
-
-    /**
-     * D3/D4 DIAGNOSTIC (temporary, cancel-only): asks Phantom to sign a variant of the swap tx to isolate
-     * what its scanner blocks. Uses signTransactions (sign-only); the app NEVER broadcasts the result
-     * (signed bytes are discarded), so even an accidental confirm cannot move funds.
-     * noMemoRef = full payment without memo+reference; noTransfer = swap into payer's own USDC ATA only.
-     */
-    fun diagnosticVariant(host: ComponentActivity, variant: String) = host.lifecycleScope.launch {
-        perform {
-            check(_uiState.value.mainnet) { "switch to mainnet first" }
-            val payer = checkNotNull(_uiState.value.address) { "connect wallet first" }
-            val qr = PocHttp.post(
-                "${PocHttp.WORKER}/v1/invoices",
-                JSONObject().put("network", "mainnet").put("recipient", TEST_MERCHANT)
-                    .put("amountAtomic", "100000").put("label", "Gecko Cafe").put("memo", "geckotap-diag"),
-            ).getString("qr")
-            val req = SolanaPay.parse(qr, SolanaPay.Network.MAINNET)
-            val result = withWalletSession(host, payer) {
-                seekerConnect.transact(host) { auth ->
-                    val acct = auth.accounts.firstOrNull()?.address
-                    check(acct == payer) { "Wallet account changed ($acct != $payer)" }
-                    _uiState.update { it.copy(message = "Building diagnostic $variant…") }
-                    val built = PocHttp.post(
-                        "${PocHttp.WORKER}/v1/payments/build",
-                        JSONObject().put("reference", req.reference).put("payer", payer)
-                            .put("inputMint", "So11111111111111111111111111111111111111112").put("diag", variant),
-                    )
-                    check(built.optString("diag") == variant) { "Worker did not return diag $variant" }
-                    val tx = android.util.Base64.decode(built.getString("transactionBase64"), android.util.Base64.NO_WRAP)
-                    val parsed = V0Message.parseTransaction(tx)
-                    val dec = MessageDecoder.decode(parsed.message)
-                    check(b58(dec.staticKeys[0]) == payer) { "fee payer is not the connected wallet" }
-                    val programs = dec.instructions.map { b58(dec.staticKeys[it.programIdIndex]).take(6) }
-                    val maxIn = built.getString("maxInAtomic").toLong()
-                    check(maxIn <= 2_000_000L) { "diag maxIn $maxIn too high" }
-                    Log.i(TAG, "DIAG $variant request sent to wallet (signTransactions, never broadcast) programs=$programs ixs=${dec.instructions.size} ALTs=${dec.lookups.size} size=${tx.size} maxIn=$maxIn sim=${built.opt("unitsConsumed")}CU")
-                    val t0 = System.currentTimeMillis()
-                    try {
-                        signTransactions(listOf(tx)).single()
-                        Log.i(TAG, "DIAG $variant wallet RETURNED A SIGNATURE after ${System.currentTimeMillis() - t0} ms (normal sign screen; signature DISCARDED, NOT sent)")
-                        "DIAG $variant: wallet signed (NOT blocked). Signature discarded, nothing sent."
-                    } catch (e: SeekerConnectException) {
-                        Log.i(TAG, "DIAG $variant wallet returned ${e.code} after ${System.currentTimeMillis() - t0} ms: ${e.message}")
-                        "DIAG $variant: wallet returned ${e.code} (nothing sent). Report what Phantom showed."
-                    }
-                }
-            }
-            result
         }
     }
 

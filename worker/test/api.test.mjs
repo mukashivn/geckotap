@@ -155,12 +155,27 @@ test('existing merchant ATA: no create instruction, review says exists, rent 0',
   assert.ok(!msg.staticAccounts.includes('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'));
 });
 
-test('duplicate-test rebuild: only when enabled AND devnet; otherwise paid invoice is closed', async () => {
-  for (const [flag, ask, expect] of [[false, true, 409], [true, false, 409], [true, true, 200]]) {
-    const d = deps({ devnetDuplicateTest: flag });
-    const { body: inv } = await mkInvoice(d);
-    await d.store.setInvoiceStatus(inv.id, ['OPEN'], 'FINALIZED');
-    const r = await route(post('/v1/payments/build', { invoiceId: inv.id, payer: PAYER, inputMint: DEVNET_USDC, duplicateTest: ask }), d);
-    assert.equal(r.status, expect, `flag=${flag} ask=${ask}`);
+test('T002: production build route cannot reopen a paid invoice, even if a legacy deps flag or request field asks', async () => {
+  for (const flag of [false, true]) {
+    for (const ask of [false, true]) {
+      const d = deps({ devnetDuplicateTest: flag });
+      const { body: inv } = await mkInvoice(d);
+      await d.store.setInvoiceStatus(inv.id, ['OPEN'], 'FINALIZED');
+      const r = await route(post('/v1/payments/build', { invoiceId: inv.id, payer: PAYER, inputMint: DEVNET_USDC, duplicateTest: ask }), d);
+      assert.equal(r.status, 409, `flag=${flag} ask=${ask}`);
+    }
+  }
+});
+
+test('T002: production build route rejects diagnostic variant requests on direct and swap paths', async () => {
+  for (const walletDiag of [false, true]) {
+    for (const inputMint of [DEVNET_USDC, 'So11111111111111111111111111111111111111112']) {
+      const d = deps({ walletDiag });
+      const { body: inv } = await mkInvoice(d);
+      for (const diag of ['noMemoRef', 'noTransfer', 'noRef', 'noMemo']) {
+        const r = await route(post('/v1/payments/build', { invoiceId: inv.id, payer: PAYER, inputMint, diag }), d);
+        assert.equal(r.status, 400, `walletDiag=${walletDiag} mint=${inputMint.slice(0, 4)} diag=${diag}`);
+      }
+    }
   }
 });

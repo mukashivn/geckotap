@@ -1,18 +1,6 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
-}
-
-val pocRpcProps = Properties().apply {
-    rootProject.file("poc-rpc.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
-}
-
-fun pocRpc(key: String): String {
-    val v = (pocRpcProps.getProperty(key) ?: System.getenv(key) ?: "").trim()
-    require(v.isEmpty() || (v.startsWith("https://") && !v.contains('"') && !v.contains('\\'))) { "$key must be an https URL" }
-    return v
 }
 
 android {
@@ -32,17 +20,9 @@ android {
     }
 
     buildTypes {
-        debug {
-            // Phase 0 POC: optional dedicated phone RPC (e.g. same provider as the Worker, so the
-            // blockhash it returns is known to the node that broadcasts). Read from the git-ignored
-            // android/poc-rpc.properties or env. The URL ends up inside the DEBUG APK: use a key
-            // restricted to this POC and never ship it (T24 secret scan). Release builds get "".
-            buildConfigField("String", "MAINNET_RPC_URL", "\"${pocRpc("GECKOTAP_MAINNET_RPC_URL")}\"")
-            buildConfigField("String", "DEVNET_RPC_URL", "\"${pocRpc("GECKOTAP_DEVNET_RPC_URL")}\"")
-        }
+        // FR-026 / T001: no provider credential is injected into any build type. The phone talks to the
+        // public, credential-free Solana RPC; provider keys stay in Worker secrets only.
         release {
-            buildConfigField("String", "MAINNET_RPC_URL", "\"\"")
-            buildConfigField("String", "DEVNET_RPC_URL", "\"\"")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

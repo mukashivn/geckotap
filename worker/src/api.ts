@@ -5,7 +5,7 @@
 // The Worker never signs. It returns an unsigned v0 tx that has already been simulated.
 import { address, getAddressDecoder } from '@solana/kit';
 import { buildDirectUsdcTx, ata } from './directUsdc.ts';
-import { buildSwapUsdcTx, decodeLookupTable, preflightBalances, decodeJupiterExactOut, SwapPolicyError, NATIVE_MINT, DIAG_VARIANTS, type DiagVariant } from './swapUsdc.ts';
+import { buildSwapUsdcTx, decodeLookupTable, preflightBalances, decodeJupiterExactOut, SwapPolicyError, NATIVE_MINT } from './swapUsdc.ts';
 import { encodeTransferRequest, formatAmount, isPubkey, USDC_MINTS, type Network } from './solanaPay.ts';
 import { DuplicateReference, type Invoice, type Receipt, type Store } from './store.ts';
 import { verifyPaymentTx, type VerifyCode } from './verify.ts';
@@ -22,15 +22,12 @@ export interface Deps {
   allowedNetworks: Network[];
   maxAmountAtomic: bigint;
   invoiceTtlMs: number;
-  devnetDuplicateTest?: boolean;
   /** Stage C: Jupiter V1 client (mainnet only). Absent = swap disabled. */
   jupiter?: Jupiter;
   /** Hard cap for mainnet invoices during the POC (default 1 USDC). */
   maxMainnetAmountAtomic?: bigint;
   computeUnitPriceMicroLamports?: bigint;
   sleep?: (ms: number) => Promise<void>;
-  /** TEMPORARY: allow cancel-only wallet-scanner diagnostic builds (local .dev.vars WALLET_DIAG=1). */
-  walletDiag?: boolean;
   /** Stage D: CoinGecko market data (key stays in the Worker). */
   market?: MarketService;
 }
@@ -156,17 +153,12 @@ export async function buildPayment(body: any, d: Deps) {
   const inputMint = pubkey(body.inputMint, 'inputMint');
   if (!inv) throw new ApiError(404, 'NOT_FOUND');
   if (!d.allowedNetworks.includes(inv.network)) throw new ApiError(403, 'NETWORK_DISABLED', inv.network);
-  // T19 test hook: rebuild for an already-paid invoice so a real duplicate can land on devnet.
-  // Only when the operator enables it locally AND the invoice is devnet. Never on mainnet.
-  const duplicateTest = body.duplicateTest === true && d.devnetDuplicateTest === true && inv.network === 'devnet';
-  if (inv.status !== 'OPEN' && !duplicateTest) throw new ApiError(409, 'INVOICE_NOT_OPEN', inv.status);
+  if (inv.status !== 'OPEN') throw new ApiError(409, 'INVOICE_NOT_OPEN', inv.status);
   if (d.now() >= inv.expiresAt) throw new ApiError(409, 'INVOICE_EXPIRED');
   if (payer === inv.reference) throw new ApiError(400, 'BAD_FIELD', 'payer');
-  if (inputMint !== inv.mint) {
-    const diag = typeof body.diag === 'string' && DIAG_VARIANTS.includes(body.diag) ? body.diag as DiagVariant : undefined;
-    if (body.diag !== undefined && (!diag || d.walletDiag !== true)) throw new ApiError(403, 'DIAG_DISABLED');
-    return buildSwapPayment(inv, payer, inputMint, d, diag);
-  }
+  // T002: production clients never request test/diagnostic variants; the field is refused outright.
+  if (body.diag !== undefined) throw new ApiError(400, 'BAD_FIELD', 'diag');
+  if (inputMint !== inv.mint) return buildSwapPayment(inv, payer, inputMint, d);
 
   const usdc = USDC_MINTS[inv.network];
   const payerAta = await ata(address(payer), address(inv.mint));
@@ -207,7 +199,7 @@ export async function buildPayment(body: any, d: Deps) {
     lastValidBlockHeight: String(bh.value.lastValidBlockHeight),
     reviewSummary: {
       network: inv.network, recipient: inv.recipient, invoiceId: inv.id, merchantAta, payerAta, mint: inv.mint,
-      merchantAtaExists: merchantInfo.value !== null, duplicateTest,
+      merchantAtaExists: merchantInfo.value !== null,
       amountAtomic: inv.amountAtomic.toString(), amount: formatAmount(inv.amountAtomic, usdc.decimals),
       reference: inv.reference, memo: inv.memo, createMerchantAta: merchantInfo.value === null, ataRentLamports, baseFeeLamports: 5000,
       unitsConsumed: sim.value.unitsConsumed ?? null, sizeBytes: built.sizeBytes, instructionCount: built.instructionCount,
@@ -219,7 +211,7 @@ export async function buildPayment(body: any, d: Deps) {
 // --- Stage C: pay with another token, merchant still receives exactly A USDC -----------
 // Jupiter V1 ExactOut (ADR-009) -> compose -> simulate (wide CU) -> rebuild with tight CU -> simulate again.
 // Every step fails closed; nothing is returned unless the final tx simulated with merchant delta == A.
-async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, d: Deps, diagVariant?: DiagVariant) {
+async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, d: Deps) {
   if (!d.jupiter) throw new ApiError(422, 'SWAP_DISABLED');
   if (inv.network !== 'mainnet') throw new ApiError(422, 'SWAP_MAINNET_ONLY', 'Jupiter routes exist on mainnet only');
   const input = SWAP_INPUTS[inputMint];
@@ -262,7 +254,7 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
   const base = {
     payer, recipient: inv.recipient, mint: inv.mint, decimals: usdc.decimals, amountAtomic: inv.amountAtomic, reference: inv.reference,
     memo: inv.memo, createMerchantAta, blockhash: bh.value.blockhash, lastValidBlockHeight: BigInt(bh.value.lastValidBlockHeight),
-    quote, jup, lookupTables, computeUnitPriceMicroLamports: cuPrice, diagVariant,
+    quote, jup, lookupTables, computeUnitPriceMicroLamports: cuPrice,
   };
   const simulate = async (b64: string) => (await d.rpc.call(inv.network, 'simulateTransaction', [b64, {
     encoding: 'base64', sigVerify: false, replaceRecentBlockhash: false, commitment: 'confirmed',
@@ -281,7 +273,7 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
     sim = await simulate(built.transactionBase64);
     if (sim.err !== null) throw new ApiError(422, 'SIMULATION_FAILED', { err: sim.err, logs: (sim.logs ?? []).slice(-6) });
     const post = BigInt(sim.accounts?.[0]?.data?.parsed?.info?.tokenAmount?.amount ?? 0);
-    if (post - preMerchant !== (diagVariant === 'noTransfer' ? 0n : inv.amountAtomic)) throw new ApiError(422, 'SIMULATED_DELTA_MISMATCH', `${post - preMerchant}`);
+    if (post - preMerchant !== inv.amountAtomic) throw new ApiError(422, 'SIMULATED_DELTA_MISMATCH', `${post - preMerchant}`);
     const route = decodeJupiterExactOut(jup.swapInstruction);
     const pf = preflightBalances({
       inputMint, maxInAtomic: route.maxIn, payerLamports: BigInt(bal.value), payerInputTokenAtomic: payerInputAtomic,
@@ -290,13 +282,6 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
     });
     if (!pf.ok) throw new ApiError(422, pf.code, pf.detail);
 
-    if (diagVariant) {
-      // Diagnostic only: no attempt row, never a payment.
-      return {
-        diag: diagVariant, transactionBase64: built.transactionBase64, lastValidBlockHeight: String(bh.value.lastValidBlockHeight),
-        maxInAtomic: route.maxIn.toString(), unitsConsumed: sim.unitsConsumed ?? null, instructionCount: built.instructionCount, sizeBytes: built.sizeBytes,
-      };
-    }
     const attemptId = hexId(d);
     await d.store.insertAttempt({
       id: attemptId, invoiceId: inv.id, payer, inputMint, blockhash: bh.value.blockhash,
@@ -307,7 +292,7 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
       lastValidBlockHeight: String(bh.value.lastValidBlockHeight),
       reviewSummary: {
         network: inv.network, recipient: inv.recipient, invoiceId: inv.id, merchantAta, payerAta: payerUsdcAta, mint: inv.mint,
-        merchantAtaExists: !createMerchantAta, duplicateTest: false, path: 'swap',
+        merchantAtaExists: !createMerchantAta, path: 'swap',
         amountAtomic: inv.amountAtomic.toString(), amount: formatAmount(inv.amountAtomic, usdc.decimals),
         reference: inv.reference, memo: inv.memo, createMerchantAta, ataRentLamports, payerUsdcAtaRentLamports: payerUsdcAtaRent, baseFeeLamports: 5000,
         input: { mint: inputMint, symbol: input.symbol, decimals: input.decimals, quotedInAtomic: route.quotedIn.toString(), maxInAtomic: route.maxIn.toString(), slippageBps: route.slippageBps },

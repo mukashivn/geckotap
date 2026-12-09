@@ -47,3 +47,7 @@ node_modules/
 
 # Phase 0 evidence (local only)
 /evidence/
+
+# Spec Kit (local only)
+/.agents/
+/.specify/

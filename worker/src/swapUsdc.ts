@@ -72,18 +72,7 @@ export interface SwapUsdcParams {
   computeUnitPriceMicroLamports: bigint;
   /** Max input the payer may spend (atomic units of inputMint); default = quote.otherAmountThreshold. */
   maxInAtomic?: bigint;
-  /** TEST ONLY (C4/T08): transfer a different amount than the quote covers, to prove on-chain atomic revert. */
-  testOnlyTransferAmountAtomic?: bigint;
-  /**
-   * TEMPORARY wallet-scanner diagnostic (Phantom "request blocked"); never paid, never verified as a payment.
-   * noMemoRef = full payment without memo + reference. noTransfer = swap only into the payer's own USDC ATA.
-   */
-  diagVariant?: DiagVariant;
 }
-
-/** TEMPORARY wallet-scanner diagnostics. noRef = memo kept, reference dropped; noMemo = reference kept, memo dropped. */
-export type DiagVariant = 'noMemoRef' | 'noTransfer' | 'noRef' | 'noMemo';
-export const DIAG_VARIANTS: readonly string[] = ['noMemoRef', 'noTransfer', 'noRef', 'noMemo'];
 
 export interface BuiltSwapTx {
   transactionBase64: string;
@@ -209,14 +198,10 @@ export async function composeSwapTx(p: SwapUsdcParams, maxIn: bigint): Promise<B
     toIx(j.swapInstruction),
     ...(j.cleanupInstruction ? [toIx(j.cleanupInstruction)] : []),
   ];
-  if (p.diagVariant !== 'noTransfer') {
-    if (p.createMerchantAta) ixs.push(getCreateAssociatedTokenIdempotentInstruction({ payer: payerSigner, ata: merchantAta, owner: recipient, mint }));
-    const keepMemo = p.diagVariant !== 'noMemoRef' && p.diagVariant !== 'noMemo';
-    const keepRef = p.diagVariant !== 'noMemoRef' && p.diagVariant !== 'noRef';
-    if (p.memo !== null && keepMemo) ixs.push(getAddMemoInstruction({ memo: p.memo }, { programAddress: MEMO_PROGRAM }));
-    const transfer = getTransferCheckedInstruction({ source: payerUsdcAta, mint, destination: merchantAta, authority: payerSigner, amount: p.testOnlyTransferAmountAtomic ?? p.amountAtomic, decimals: p.decimals });
-    ixs.push(!keepRef ? transfer : { ...transfer, accounts: [...transfer.accounts, { address: address(p.reference), role: AccountRole.READONLY }] });
-  }
+  if (p.createMerchantAta) ixs.push(getCreateAssociatedTokenIdempotentInstruction({ payer: payerSigner, ata: merchantAta, owner: recipient, mint }));
+  if (p.memo !== null) ixs.push(getAddMemoInstruction({ memo: p.memo }, { programAddress: MEMO_PROGRAM }));
+  const transfer = getTransferCheckedInstruction({ source: payerUsdcAta, mint, destination: merchantAta, authority: payerSigner, amount: p.amountAtomic, decimals: p.decimals });
+  ixs.push({ ...transfer, accounts: [...transfer.accounts, { address: address(p.reference), role: AccountRole.READONLY }] });
 
   // Only Jupiter's own ALTs. The reference is never in them, so it stays a static key (verifier rule).
   const altInput: Record<Address, Address[]> = {};

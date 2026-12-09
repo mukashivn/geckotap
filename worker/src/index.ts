@@ -10,8 +10,6 @@ interface Env {
   SOLANA_DEVNET_RPC_URL: string;
   ALLOWED_NETWORKS?: string;   // comma list; default "devnet"
   MAX_AMOUNT_ATOMIC?: string;  // default 100 USDC
-  POC_DEVNET_DUPLICATE_TEST?: string; // "1" = allow T19 duplicate rebuild on devnet (local .dev.vars only)
-  WALLET_DIAG?: string; // "1" = TEMPORARY cancel-only wallet-scanner diagnostic builds (local .dev.vars only)
   MAX_MAINNET_AMOUNT_ATOMIC?: string; // default 1 USDC (Phase 0 cap)
   SWAP_ENABLED?: string;             // "1" = Jupiter swap branch on
   CU_PRICE_MICROLAMPORTS?: string;   // default 20000
@@ -38,8 +36,6 @@ export default {
       allowedNetworks: allowed,
       maxAmountAtomic: BigInt(env.MAX_AMOUNT_ATOMIC ?? '100000000'),
       invoiceTtlMs: 15 * 60 * 1000,
-      devnetDuplicateTest: env.POC_DEVNET_DUPLICATE_TEST === '1',
-      walletDiag: env.WALLET_DIAG === '1',
       jupiter: env.SWAP_ENABLED === '1' ? httpJupiter() : undefined,
       maxMainnetAmountAtomic: BigInt(env.MAX_MAINNET_AMOUNT_ATOMIC ?? '1000000'),
       computeUnitPriceMicroLamports: BigInt(env.CU_PRICE_MICROLAMPORTS ?? '20000'),
