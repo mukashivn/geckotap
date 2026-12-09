@@ -1,0 +1,20 @@
+{
+  "name": "geckotap-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "SOLANA_MAINNET_RPC_URL": "https://api.mainnet-beta.solana.com",
+    "SOLANA_DEVNET_RPC_URL": "https://api.devnet.solana.com",
+    "ALLOWED_NETWORKS": "devnet",
+    "MAX_AMOUNT_ATOMIC": "100000000"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "geckotap-poc",
+      // Placeholder until an approved deploy (O4). Local dev uses .wrangler/state.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

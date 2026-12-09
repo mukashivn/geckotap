@@ -1,0 +1,5 @@
+# Phase 0 POC: optional phone RPC for the DEBUG app. Git-ignored. Copy to poc-rpc.properties and fill in.
+# The URL is compiled into the debug APK: use a key restricted to this POC, never commit, never ship.
+# Leave empty to use the public Solana RPC.
+GECKOTAP_MAINNET_RPC_URL=
+GECKOTAP_DEVNET_RPC_URL=

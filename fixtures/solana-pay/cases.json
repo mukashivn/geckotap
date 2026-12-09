@@ -1,0 +1,54 @@
+{
+  "_comment": "Shared Solana Pay transfer-request fixtures used by worker (TS) and android (Kotlin) tests. Addresses are random test keys, not real wallets.",
+  "keys": {
+    "recipient": "5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr",
+    "reference": "4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3",
+    "reference2": "83YdPsrC8xBWh62XuMVZbJJVjt5rV46EPpVFUZQHwvYZ",
+    "short31": "3iGLNts2z51b3iDGNyCzm3ekPk9o1fABZF1kBR5CPJ4",
+    "devnetUsdc": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+    "mainnetUsdc": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+  },
+  "valid": [
+    {
+      "name": "minimal devnet",
+      "network": "devnet",
+      "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3",
+      "expect": { "recipient": "5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr", "mint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", "amountAtomic": "5000000", "reference": "4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "label": null, "message": null, "memo": null }
+    },
+    {
+      "name": "decimals, label, message, memo with encoding",
+      "network": "devnet",
+      "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=0.010001&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3&label=Gecko%20Caf%C3%A9&message=Order%20%2342&memo=INV-1",
+      "expect": { "recipient": "5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr", "mint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", "amountAtomic": "10001", "reference": "4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "label": "Gecko Café", "message": "Order #42", "memo": "INV-1" }
+    },
+    {
+      "name": "mainnet usdc, param order irrelevant",
+      "network": "mainnet",
+      "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&amount=12.5",
+      "expect": { "recipient": "5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr", "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "amountAtomic": "12500000", "reference": "4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "label": null, "message": null, "memo": null }
+    }
+  ],
+  "invalid": [
+    { "name": "wrong scheme", "network": "devnet", "url": "https://example.com/pay", "error": "NOT_SOLANA_URL" },
+    { "name": "transaction request", "network": "devnet", "url": "solana:https%3A%2F%2Fexample.com%2Fpay", "error": "TRANSACTION_REQUEST_UNSUPPORTED" },
+    { "name": "transaction request raw", "network": "devnet", "url": "solana:https://example.com/pay?x=1", "error": "TRANSACTION_REQUEST_UNSUPPORTED" },
+    { "name": "bad recipient chars", "network": "devnet", "url": "solana:0OIl5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hy?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_RECIPIENT" },
+    { "name": "recipient not 32 bytes", "network": "devnet", "url": "solana:3iGLNts2z51b3iDGNyCzm3ekPk9o1fABZF1kBR5CPJ4?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_RECIPIENT" },
+    { "name": "missing amount", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "MISSING_AMOUNT" },
+    { "name": "too many decimals", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=1.0000001&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "no leading zero", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=.5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "trailing dot", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5.&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "negative", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=-5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "scientific", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5e3&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "zero", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=0.000000&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "huge amount overflows u64", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=99999999999999999999&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "BAD_AMOUNT" },
+    { "name": "native SOL (no spl-token)", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "MISSING_SPL_TOKEN" },
+    { "name": "mainnet mint on devnet", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "MINT_NOT_ALLOWED" },
+    { "name": "missing reference", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", "error": "MISSING_REFERENCE" },
+    { "name": "two references", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3&reference=83YdPsrC8xBWh62XuMVZbJJVjt5rV46EPpVFUZQHwvYZ", "error": "MULTIPLE_REFERENCES" },
+    { "name": "bad reference", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=3iGLNts2z51b3iDGNyCzm3ekPk9o1fABZF1kBR5CPJ4", "error": "BAD_REFERENCE" },
+    { "name": "duplicate amount", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&amount=6&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3", "error": "DUPLICATE_PARAM" },
+    { "name": "unknown param", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3&redirect=x", "error": "UNKNOWN_PARAM" },
+    { "name": "bad percent encoding", "network": "devnet", "url": "solana:5tmEfLhD8zAPJk5PQoZvy3CqykcctgySS4hyCdpqhZgr?amount=5&spl-token=4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU&reference=4hYeiRds3pf8qrpL7qDfH97d3HwyXwjHsqT1YojYv2N3&label=%E0%A4%A", "error": "BAD_ENCODING" }
+  ]
+}

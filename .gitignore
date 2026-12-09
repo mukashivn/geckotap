@@ -33,3 +33,17 @@ google-services.json
 
 # Android Profiling
 *.hprof
+/specs/
+
+# Worker dependencies, local state, and secrets
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.dev.vars.example
+!.env.example
+
+# Phase 0 evidence (local only)
+/evidence/

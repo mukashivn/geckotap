@@ -1,0 +1,22 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "fun.geckotap.app",
+      "sha256_cert_fingerprints": [
+        "91:6D:08:10:EF:C2:07:6D:5E:68:0E:65:95:56:0C:A8:50:22:D5:F0:4E:27:B5:B9:F2:FF:4C:28:62:41:74:86"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "fun.geckotap.poc",
+      "sha256_cert_fingerprints": [
+        "91:6D:08:10:EF:C2:07:6D:5E:68:0E:65:95:56:0C:A8:50:22:D5:F0:4E:27:B5:B9:F2:FF:4C:28:62:41:74:86"
+      ]
+    }
+  }
+]

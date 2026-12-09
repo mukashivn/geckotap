@@ -1,0 +1,7 @@
+{
+  // Static identity page for wallet app verification (Digital Asset Links). Assets only: no Worker code.
+  "name": "geckotap-id",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public" },
+  "workers_dev": true
+}

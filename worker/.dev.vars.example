@@ -1,0 +1,6 @@
+# Local only. Copy to .dev.vars and fill in your Analyst API key there.
+COINGECKO_API_KEY=
+
+# Dedicated RPC (public Solana RPC blocks Worker traffic with 403). Keep out of Git/chat.
+# SOLANA_DEVNET_RPC_URL=https://devnet.helius-rpc.com/?api-key=<key>
+# SOLANA_MAINNET_RPC_URL=https://mainnet.helius-rpc.com/?api-key=<key>
