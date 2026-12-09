@@ -7,6 +7,12 @@ object PayLink {
         data class Invalid(val code: String, val message: String) : Result
     }
 
+    enum class Source { PASTE, CAMERA, INTENT }
+
+    /** Single entry for every input source: same strict validation, no source-specific leniency. */
+    @Suppress("UNUSED_PARAMETER")
+    fun fromInput(source: Source, text: String?, network: Network): Result = parse(text.orEmpty(), network)
+
     /** Strict parse for [network] plus the product amount range (0.01 – 20 USDC). Never rounds, never guesses. */
     fun parse(text: String, network: Network): Result {
         val s = text.trim()

@@ -104,6 +104,40 @@ class PaymentCoordinatorTest {
     }
 
     @Test
+    fun transientRpcFailureIsRetriedThenVerified() = runBlocking {
+        val (build, req, payer) = directCase(0)
+        var calls = 0
+        val rpc = FakeRpc().apply {
+            simulation = { if (++calls < 3) throw RpcException("Unable to resolve host \"api.devnet.solana.com\"") else okSim(req, pre = 0L) }
+        }
+        val clock = FakeClock()
+        val v = PaymentCoordinator(rpc, clock).verify(build, req, payer, null)
+        assertEquals(3, rpc.simulateCalls)
+        assertEquals(2, clock.delays.size)
+        assertEquals(build.invoiceId, v.invoiceId)
+    }
+
+    @Test
+    fun persistentRpcFailureStillStopsSigningAfterBoundedRetries() = runBlocking {
+        val (build, req, payer) = directCase(0)
+        val rpc = FakeRpc().apply { simulation = { throw RpcException("Unable to resolve host") } }
+        try {
+            PaymentCoordinator(rpc, FakeClock()).verify(build, req, payer, null)
+            fail("verified without independent simulation")
+        } catch (e: SimulationUnavailableException) {
+            assertEquals(3, rpc.simulateCalls)
+        }
+    }
+
+    @Test
+    fun failedSimulationResultIsNotRetried() = runBlocking {
+        val (build, req, payer) = directCase(0)
+        val rpc = FakeRpc().apply { simulation = { Simulation("InstructionError", null, 0) } }
+        try { PaymentCoordinator(rpc, FakeClock()).verify(build, req, payer, null); fail("accepted") } catch (e: IllegalStateException) { /* expected */ }
+        assertEquals(1, rpc.simulateCalls)
+    }
+
+    @Test
     fun balanceReadFailureAlsoStopsSigning() = runBlocking {
         val (build, req, payer) = directCase(2) // merchant ATA exists -> pre-balance read is required
         val rpc = FakeRpc().apply { balance = { throw RpcException("getTokenAccountBalance down") }; simulation = { okSim(req) } }

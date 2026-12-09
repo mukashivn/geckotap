@@ -217,14 +217,24 @@ class PaymentCoordinator(
     private suspend fun independentSimulation(tx: ByteArray, merchantAta: String, ataExists: Boolean): Pair<Long, Long> {
         val pre: Long
         val sim: Simulation
-        try {
-            pre = if (ataExists) rpc.tokenBalance(merchantAta) else 0L
-            sim = rpc.simulate(tx, merchantAta)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw SimulationUnavailableException(e)
+        // A flaky network (DNS, timeout, 429) must not force the user to start over: retry a few times, then stop signing.
+        var last: Exception? = null
+        var result: Pair<Long, Simulation>? = null
+        for (attempt in 1..RPC_ATTEMPTS) {
+            try {
+                val p = if (ataExists) rpc.tokenBalance(merchantAta) else 0L
+                result = p to rpc.simulate(tx, merchantAta)
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                last = e
+                if (attempt < RPC_ATTEMPTS) clock.delay(RPC_RETRY_DELAY_MS)
+            }
         }
+        if (result == null) throw SimulationUnavailableException(last ?: IllegalStateException("no result"))
+        pre = result.first
+        sim = result.second
         check(sim.err == null) { "independent simulation failed: ${sim.err}" }
         val post = checkNotNull(sim.watchedAmount) { "independent simulation returned no merchant account state" }
         return (post - pre) to sim.unitsConsumed
@@ -235,6 +245,8 @@ class PaymentCoordinator(
         const val USDC_DECIMALS = 6
         const val DEFAULT_PRIORITY_CAP_LAMPORTS = 10_000L
         private const val SEND_ATTEMPTS = 8
+        private const val RPC_ATTEMPTS = 3
+        private const val RPC_RETRY_DELAY_MS = 700L
         private const val SEND_RETRY_DELAY_MS = 1_500L
     }
 }

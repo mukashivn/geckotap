@@ -1,5 +1,6 @@
 package com.android
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -37,9 +38,19 @@ import com.solanamobile.seekerconnect.compose.SeekerConnectButton
 import com.solanamobile.seekerconnect.compose.SeekerConnectDialogs
 
 class MainActivity : ComponentActivity() {
+    /** Solana Pay link opened from another app; consumed once by the UI, then validated like paste and camera. */
+    private var incomingLink by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW) incomingLink = intent.dataString ?: ""
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null && intent?.action == Intent.ACTION_VIEW) incomingLink = intent.dataString ?: ""
 
         setContent {
             AndroidTheme {
@@ -51,9 +62,22 @@ class MainActivity : ComponentActivity() {
                 val pay by payVm.state.collectAsStateWithLifecycle()
                 var inReceive by rememberSaveable { mutableStateOf(false) }
                 var inPay by rememberSaveable { mutableStateOf(false) }
+                var inScan by rememberSaveable { mutableStateOf(false) }
+                var scanError by rememberSaveable { mutableStateOf<String?>(null) }
                 val network = if (state.mainnet) Network.MAINNET else Network.DEVNET
                 // A payment resumed after a restart or a foreground return must be visible.
                 LaunchedEffect(pay.stage) { if (pay.stage is PayStage.Working || pay.stage is PayStage.Done) inPay = true }
+
+                // External solana: link: same strict validation as paste/camera, then the normal Pay flow.
+                val link = incomingLink
+                LaunchedEffect(link) {
+                    if (link == null) return@LaunchedEffect
+                    incomingLink = null
+                    when (val r = PayLink.fromInput(PayLink.Source.INTENT, link, network)) {
+                        is PayLink.Result.Valid -> { payVm.reset(); payVm.submitLink(link.trim(), network, state.address); scanError = null; inScan = false; inReceive = false; inPay = true }
+                        is PayLink.Result.Invalid -> { scanError = r.message; inPay = false; inReceive = false; inScan = true }
+                    }
+                }
 
                 // Resume verification whenever the app returns to the foreground; stop while hidden.
                 val owner = LocalLifecycleOwner.current
@@ -83,6 +107,13 @@ class MainActivity : ComponentActivity() {
                             connectedWallet = wallet, network = network, busy = receive.busy, error = receive.error,
                             onCreate = { amount, recipient, label -> receiveVm.create(wallet, network, amount, recipient, label) },
                             onBack = { receiveVm.clearError(); inReceive = false },
+                            modifier = Modifier.padding(innerPadding),
+                        )
+                    } else if (inScan && !inPay) {
+                        ScanScreen(
+                            network = network, initialError = scanError,
+                            onValid = { text -> scanError = null; inScan = false; payVm.reset(); payVm.submitLink(text, network, wallet); inPay = true },
+                            onBack = { scanError = null; inScan = false },
                             modifier = Modifier.padding(innerPadding),
                         )
                     } else if (inPay) {
@@ -121,7 +152,7 @@ class MainActivity : ComponentActivity() {
                         onDisconnect = { viewModel.disconnect() },
                         onOptions = { viewModel.paymentOptions() },
                         onReceive = { inReceive = true },
-                        onPay = { inPay = true },
+                        onScan = { scanError = null; inScan = true },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -148,7 +179,7 @@ fun WalletScreen(
     onSwapUsdt: () -> Unit = {},
     onOptions: () -> Unit = {},
     onReceive: () -> Unit = {},
-    onPay: () -> Unit = {},
+    onScan: () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -176,8 +207,8 @@ fun WalletScreen(
             Button(onClick = onReceive, enabled = !state.isLoading) {
                 Text("Receive: request USDC payment")
             }
-            Button(onClick = onPay, enabled = !state.isLoading) {
-                Text("Pay: open a payment link")
+            Button(onClick = onScan, enabled = !state.isLoading) {
+                Text("Scan to pay")
             }
             Button(onClick = onSignMessage, enabled = !state.isLoading) {
                 Text("Sign message")
