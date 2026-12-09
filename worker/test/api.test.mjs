@@ -179,3 +179,185 @@ test('T002: production build route rejects diagnostic variant requests on direct
     }
   }
 });
+
+// ---------------------------------------------------------------------------------------
+// T005: bounded payload, fan-out, request rate, upstream timeouts/retries, sanitized logs
+// ---------------------------------------------------------------------------------------
+import { RateLimiter, LIMITS, httpRpc, httpJupiter } from '../src/api.ts';
+
+const SECRET_URL = 'https://mainnet.rpc.example/v2/SECRETKEY123?api-key=SECRETKEY123';
+
+async function captureConsole(fn) {
+  const lines = [];
+  const orig = { error: console.error, warn: console.warn, log: console.log };
+  const grab = (...a) => lines.push(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' '));
+  console.error = grab; console.warn = grab; console.log = grab;
+  try { await fn(); } finally { Object.assign(console, orig); }
+  return lines.join('\n');
+}
+
+test('T005 payload bound: multi-byte body over byte limit and oversized content-length are 413', async () => {
+  const d = deps();
+  const big = JSON.stringify({ network: 'devnet', recipient: MERCHANT, amountAtomic: '1', label: 'é'.repeat(3000) });
+  assert.ok(big.length < LIMITS.maxBodyBytes && new TextEncoder().encode(big).length > LIMITS.maxBodyBytes);
+  let r = await route(post('/v1/invoices', big), d);
+  assert.equal(r.status, 413);
+  assert.equal((await r.json()).code, 'BODY_TOO_LARGE');
+  r = await route(new Request('http://x/v1/invoices', { method: 'POST', body: '{}', headers: { 'content-length': String(LIMITS.maxBodyBytes + 1) } }), d);
+  assert.equal(r.status, 413);
+  // injected limit
+  const tiny = deps({ limits: { maxBodyBytes: 20 } });
+  r = await route(post('/v1/invoices', { network: 'devnet', recipient: MERCHANT, amountAtomic: '1500000' }), tiny);
+  assert.equal(r.status, 413);
+  assert.equal(d.store.invoices.size, 0);
+  assert.equal((await mkInvoice(deps())).status, 201);
+});
+
+test('T005 rate limit: per-client window, 429 + Retry-After, /health exempt, window resets', async () => {
+  const d = deps();
+  d.rateLimiter = new RateLimiter({ max: 3, windowMs: 10_000 });
+  const as = (ip) => new Request('http://x/v1/invoices/' + '0'.repeat(32), ip ? { headers: { 'cf-connecting-ip': ip } } : {});
+  for (let i = 0; i < 3; i++) assert.equal((await route(as('1.1.1.1'), d)).status, 404);
+  let r = await route(as('1.1.1.1'), d);
+  assert.equal(r.status, 429);
+  assert.equal((await r.json()).code, 'RATE_LIMITED');
+  assert.equal(r.headers.get('retry-after'), '10');
+  assert.equal((await route(as('2.2.2.2'), d)).status, 404, 'other client unaffected');
+  assert.equal((await route(get('/health'), d)).status, 200, 'health exempt');
+  d.advance(4_000);
+  assert.equal(r = await route(as('1.1.1.1'), d), r);
+  assert.equal(r.headers.get('retry-after'), '6');
+  assert.equal(r.status, 429);
+  d.advance(6_000);
+  assert.equal((await route(as('1.1.1.1'), d)).status, 404, 'window reset');
+  // missing header shares the "unknown" bucket
+  const d2 = deps({ rateLimiter: new RateLimiter({ max: 1, windowMs: 1000 }) });
+  assert.equal((await route(as(null), d2)).status, 404);
+  assert.equal((await route(as(null), d2)).status, 429);
+});
+
+test('T005 rate limiter memory is bounded', () => {
+  const rl = new RateLimiter({ max: 1, windowMs: 1000, maxKeys: 50 });
+  for (let i = 0; i < 500; i++) rl.hit(`ip${i}`, 0);
+  assert.ok(rl.size <= 50);
+});
+
+function fakeMarket(seen) {
+  return {
+    async snapshot(mints) {
+      seen.push(mints);
+      return {
+        source: 'coingecko-onchain-simple-token-price', network: 'solana', plan: 'pro', observedAt: new Date(0).toISOString(), stale: false, ageSec: 0,
+        attribution: { text: 't', url: 'u' },
+        tokens: mints.map((address) => ({ address, priceUsd: '1', marketCapUsd: null, volume24hUsd: null, priceChange24hPct: '0', reserveUsd: '1000000', lastTradeAt: null, lastTradeAgeSec: 1, missing: [] })),
+      };
+    },
+  };
+}
+
+test('T005 quote fan-out: /v1/options mints capped with typed error, subset limits market lookups', async () => {
+  const seen = [];
+  const d = deps({ market: fakeMarket(seen) });
+  const { body: inv } = await mkInvoice(d);
+  const SOL = 'So11111111111111111111111111111111111111112';
+  const many = Array.from({ length: LIMITS.maxOptionMints + 1 }, () => SOL);
+  let r = await route(post('/v1/options', { invoiceId: inv.id, mints: many }), d);
+  assert.equal(r.status, 400);
+  assert.equal((await r.json()).code, 'TOO_MANY_MINTS');
+  assert.equal(seen.length, 0, 'no upstream work before the cap check');
+  r = await route(post('/v1/options', { invoiceId: inv.id, mints: ['nope'] }), d);
+  assert.equal((await r.json()).code, 'BAD_FIELD');
+  r = await route(post('/v1/options', { invoiceId: inv.id, mints: SOL }), d);
+  assert.equal(r.status, 400);
+  r = await route(post('/v1/options', { invoiceId: inv.id, mints: [SOL] }), d);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).options.length, 2); // USDC always + SOL
+  assert.equal(seen[0].length, 2);
+  // default (no mints) behavior unchanged: all candidates
+  r = await route(post('/v1/options', { invoiceId: inv.id }), d);
+  assert.equal((await r.json()).options.length, 5);
+  // injected cap
+  const d2 = deps({ market: fakeMarket([]), limits: { maxOptionMints: 1 } });
+  const { body: inv2 } = await mkInvoice(d2);
+  r = await route(post('/v1/options', { invoiceId: inv2.id, mints: [SOL, SOL] }), d2);
+  assert.equal((await r.json()).code, 'TOO_MANY_MINTS');
+});
+
+function seqFetch(steps, seen = []) {
+  return async (url, init) => {
+    seen.push({ url, init });
+    const s = steps.shift();
+    if (s === 'hang') return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('timed out', 'TimeoutError'))));
+    if (s === 'throw') throw new Error(`connect ECONNREFUSED ${SECRET_URL}`);
+    if (typeof s === 'number') return new Response(s === 200 ? JSON.stringify({ result: 'ok' }) : `echo ${SECRET_URL}`, { status: s });
+    throw new Error('no step');
+  };
+}
+
+test('T005 RPC client: timeout signal, fixed bounded backoff, no retry on 4xx, typed errors', async () => {
+  const sleeps = [];
+  const sleep = async (ms) => { sleeps.push(ms); };
+  const mk = (steps, extra = {}) => httpRpc({ devnet: SECRET_URL, mainnet: SECRET_URL }, { sleep, timeoutMs: 20, retryDelaysMs: [5, 7], ...extra, fetchImpl: seqFetch(steps, extra.seen) });
+  const seen = [];
+  assert.equal(await mk([503, 429, 200], { seen }).call('devnet', 'getLatestBlockhash', []), 'ok');
+  assert.deepEqual(sleeps, [5, 7]);
+  assert.ok(seen.every((s) => s.init.signal instanceof AbortSignal));
+  // retries exhausted -> typed 502 RPC_HTTP after exactly 3 calls
+  sleeps.length = 0;
+  let steps = [503, 503, 503, 200];
+  await assert.rejects(mk(steps).call('devnet', 'm', []), (e) => e.code === 'RPC_HTTP' && e.status === 502);
+  assert.equal(steps.length, 1, 'stopped after 1 + 2 retries');
+  // 4xx other than 429: no retry
+  sleeps.length = 0;
+  steps = [400, 200];
+  await assert.rejects(mk(steps).call('devnet', 'm', []), (e) => e.code === 'RPC_HTTP');
+  assert.equal(steps.length, 1);
+  assert.deepEqual(sleeps, []);
+  // timeout -> 504 RPC_TIMEOUT, retried with the same fixed delays
+  sleeps.length = 0;
+  await assert.rejects(mk(['hang', 'hang', 'hang']).call('devnet', 'm', []), (e) => e.code === 'RPC_TIMEOUT' && e.status === 504);
+  assert.deepEqual(sleeps, [5, 7]);
+  // network error -> 502 RPC_UNREACHABLE
+  await assert.rejects(mk(['throw', 'throw', 'throw']).call('devnet', 'm', []), (e) => e.code === 'RPC_UNREACHABLE' && e.status === 502 && !JSON.stringify(e.detail ?? '').includes('SECRET'));
+  // retry count is hard-capped even if configured larger
+  sleeps.length = 0;
+  steps = Array(20).fill(503);
+  await assert.rejects(mk(steps, { retryDelaysMs: [1, 1, 1, 1, 1, 1, 1, 1] }).call('devnet', 'm', []));
+  assert.ok(20 - steps.length <= 1 + LIMITS.maxRetries);
+  assert.ok(sleeps.length <= LIMITS.maxRetries);
+});
+
+test('T005 Jupiter client: timeout, bounded retry, typed errors', async () => {
+  const sleeps = [];
+  const sleep = async (ms) => { sleeps.push(ms); };
+  const steps = [429, 200];
+  const j = httpJupiter('https://jup.test/swap/v1', { fetchImpl: seqFetch(steps), sleep, timeoutMs: 20, retryDelaysMs: [3] });
+  assert.deepEqual(await j.quote({ a: 'b' }), { result: 'ok' });
+  assert.deepEqual(sleeps, [3]);
+  const j2 = httpJupiter('https://jup.test/swap/v1', { fetchImpl: seqFetch(['hang', 'hang']), sleep, timeoutMs: 20, retryDelaysMs: [3] });
+  await assert.rejects(j2.swapInstructions({}), (e) => e.code === 'JUPITER_TIMEOUT' && e.status === 504);
+  const j3 = httpJupiter('https://jup.test/swap/v1', { fetchImpl: seqFetch([400, 200]), sleep, retryDelaysMs: [3] });
+  await assert.rejects(j3.quote({}), (e) => e.code === 'JUPITER_HTTP');
+});
+
+test('T005 logs are sanitized: RPC URL, key, upstream body, request body never reach console', async () => {
+  const sleep = async () => {};
+  const out = await captureConsole(async () => {
+    for (const steps of [['throw', 'throw', 'throw'], [503, 503, 503], [400], ['hang', 'hang', 'hang']]) {
+      const rpc = httpRpc({ devnet: SECRET_URL, mainnet: SECRET_URL }, { sleep, timeoutMs: 10, retryDelaysMs: [1, 1], fetchImpl: seqFetch(steps) });
+      await rpc.call('devnet', 'getAccountInfo', [MERCHANT]).catch(() => {});
+    }
+    const jup = httpJupiter('https://jup.test/swap/v1', { fetchImpl: seqFetch([500, 500]), sleep, retryDelaysMs: [1] });
+    await jup.quote({ inputMint: PAYER }).catch(() => {});
+    // unknown error inside a route handler whose message embeds the secret
+    const d = deps();
+    d.store.getInvoice = async () => { throw new Error(`boom ${SECRET_URL} payer=${PAYER}`); };
+    const r = await route(post('/v1/payments/build', { invoiceId: 'a'.repeat(32), payer: PAYER, inputMint: DEVNET_USDC }), d);
+    assert.equal(r.status, 500);
+    assert.ok(!JSON.stringify(await r.json()).includes('SECRET'));
+  });
+  assert.ok(out.length > 0, 'something is logged');
+  for (const bad of ['SECRET', 'rpc.example', 'api-key', 'https://', MERCHANT, PAYER, 'echo ']) {
+    assert.ok(!out.includes(bad), `log leaked ${bad}:\n${out}`);
+  }
+});

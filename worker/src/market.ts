@@ -2,7 +2,7 @@
 // Rules: raw values are passed through as decimal strings (no rounding), missing fields are null and listed,
 // every response carries observedAt + attribution, upstream failures are bounded and never replaced by made-up data.
 // A cached value may be served after an upstream failure only with stale=true and its real observedAt.
-import { ApiError } from './api.ts';
+import { ApiError, LIMITS } from './api.ts';
 
 export const ATTRIBUTION = { text: 'Price data by CoinGecko', url: 'https://www.coingecko.com/' } as const;
 export const MAX_MARKET_ADDRESSES = 10;
@@ -38,8 +38,8 @@ export function httpCoinGecko(o: HttpCoinGeckoOpts): CoinGecko {
   const header = plan === 'pro' ? 'x-cg-pro-api-key' : 'x-cg-demo-api-key';
   const f = o.fetchImpl ?? fetch;
   const sleep = o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  const attempts = Math.min(Math.max(o.attempts ?? 2, 1), 3);
-  const timeoutMs = o.timeoutMs ?? 4000;
+  const attempts = Math.min(Math.max(o.attempts ?? 2, 1), 1 + LIMITS.maxRetries);
+  const timeoutMs = o.timeoutMs ?? LIMITS.coingeckoTimeoutMs;
   return {
     plan,
     async tokenPrices(addresses) {

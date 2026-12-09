@@ -29,10 +29,10 @@ export interface OptionRow {
 
 function num(s: string | null): number | null { return s === null ? null : Number(s); }
 
-export async function paymentOptions(inv: Invoice, payer: string | null, market: MarketService, d: Deps) {
+export async function paymentOptions(inv: Invoice, payer: string | null, market: MarketService, d: Deps, swapMints?: string[]) {
   const usdc = USDC_MINTS.mainnet;
   const candidates = [{ mint: usdc.mint, symbol: 'USDC', decimals: usdc.decimals, path: 'direct' as const },
-    ...Object.entries(SWAP_INPUTS).map(([mint, v]) => ({ mint, ...v, path: 'swap' as const }))];
+    ...Object.entries(SWAP_INPUTS).filter(([mint]) => !swapMints || swapMints.includes(mint)).map(([mint, v]) => ({ mint, ...v, path: 'swap' as const }))];
   const snap = await market.snapshot(candidates.map((c) => c.mint));
   const byMint = new Map(snap.tokens.map((t) => [t.address, t]));
   const balances = payer ? await payerBalances(inv, payer, candidates.map((c) => c.mint), d) : null;

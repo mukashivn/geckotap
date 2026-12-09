@@ -1,4 +1,4 @@
-import { route, httpRpc, httpJupiter } from './api.ts';
+import { route, httpRpc, httpJupiter, RateLimiter } from './api.ts';
 import { D1Store, MemoryStore, type D1Like } from './store.ts';
 import { MarketService, httpCoinGecko } from './market.ts';
 import type { Network } from './solanaPay.ts';
@@ -20,6 +20,8 @@ interface Env {
 const fallbackStore = new MemoryStore();
 // Per-isolate market cache (30 s TTL). Built lazily so env is available.
 let market: MarketService | undefined;
+// Per-isolate request throttle keyed by CF-Connecting-IP (T005). Soft limit: isolates do not share state.
+const rateLimiter = new RateLimiter();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -29,6 +31,7 @@ export default {
     }
     return route(request, {
       market,
+      rateLimiter,
       store: env.DB ? new D1Store(env.DB) : fallbackStore,
       rpc: httpRpc({ devnet: env.SOLANA_DEVNET_RPC_URL, mainnet: env.SOLANA_MAINNET_RPC_URL }),
       now: () => Date.now(),

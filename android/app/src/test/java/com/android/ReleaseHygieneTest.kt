@@ -38,6 +38,19 @@ class ReleaseHygieneTest {
     }
 
     @Test
+    fun historyIsExcludedFromBackups() {
+        val manifest = File(main, "AndroidManifest.xml").readText()
+        assertTrue("allowBackup must be false", manifest.contains("android:allowBackup=\"false\""))
+        for (name in listOf("backup_rules.xml", "data_extraction_rules.xml")) {
+            val xml = File(main, "res/xml/$name").readText().replace(Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL), "")
+            assertFalse("$name must not include anything", xml.contains("<include"))
+            for (domain in listOf("file", "database", "sharedpref")) {
+                assertTrue("$name must exclude $domain", xml.contains("<exclude domain=\"$domain\""))
+            }
+        }
+    }
+
+    @Test
     fun noProviderKeyInjectionInBuildScript() {
         val gradle = File("build.gradle.kts").readText()
         assertFalse(gradle.contains("poc-rpc"))

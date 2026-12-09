@@ -36,22 +36,23 @@ data class WalletUiState(
     val mainnet: Boolean = false,
 )
 
-/** Verified, unsigned payment waiting for explicit approval (B4 devnet direct / C5 mainnet swap). */
+/** Verified, unsigned payment waiting for explicit approval (devnet direct / mainnet swap). Built only from a [VerifiedPayment] (independent simulation passed). */
 private class PendingPayment(
-    val request: SolanaPay.TransferRequest,
-    val expected: PaymentVerifier.Expected,
-    val unsignedTx: ByteArray,
-    val lastValidBlockHeight: Long,
-    val invoiceId: String,
+    val verified: VerifiedPayment,
     val mainnet: Boolean = false,
-    val swap: SwapVerifier.SwapExpected? = null,
-    val lookupTables: Map<String, List<String>> = emptyMap(),
     val swapSymbol: String = "",
     val swapDecimals: Int = 0,
     /** Hard cap on input the owner approved on the review (quoted MAX + price buffer). Every rebuild must stay <= this. */
     val approvedMaxInAtomic: Long = 0,
 ) {
+    val request get() = verified.request
+    val expected get() = verified.expected
+    val unsignedTx get() = verified.unsignedTx
+    val lastValidBlockHeight get() = verified.lastValidBlockHeight
+    val invoiceId get() = verified.invoiceId
+    val swap get() = verified.swap
     val rpcUrl get() = if (mainnet) PocHttp.MAINNET_RPC else PocHttp.DEVNET_RPC
+    fun withCap(cap: Long) = PendingPayment(verified, mainnet, swapSymbol, swapDecimals, cap)
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -146,31 +147,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun coordinator(mainnet: Boolean) = PaymentCoordinator(
+        PocRpcClient(if (mainnet) PocHttp.MAINNET_RPC else PocHttp.DEVNET_RPC), SystemClock, OUR_PRIORITY_CAP_LAMPORTS,
+    ) { Log.i(TAG, it) }
+
+    private fun workerBuild(built: JSONObject, summary: JSONObject) = WorkerBuild(
+        android.util.Base64.decode(built.getString("transactionBase64"), android.util.Base64.NO_WRAP),
+        built.getString("lastValidBlockHeight").toLong(),
+        summary.optBoolean("merchantAtaExists", false),
+        summary.getString("invoiceId"),
+    )
+
     private suspend fun buildAndReview(req: SolanaPay.TransferRequest, payer: String, target: JSONObject) {
         val usdc = SolanaPay.USDC.getValue(SolanaPay.Network.DEVNET)
         val built = PocHttp.post(
             "${PocHttp.WORKER}/v1/payments/build",
             target.put("payer", payer).put("inputMint", req.mint),
         )
-        val tx = android.util.Base64.decode(built.getString("transactionBase64"), android.util.Base64.NO_WRAP)
-        val parsed = V0Message.parseTransaction(tx)
-        check(parsed.signatures.size == 1 && parsed.signatures[0].all { it == 0.toByte() }) { "Worker tx must be unsigned" }
-        val expected = PaymentVerifier.Expected(payer, req.recipient, req.mint, usdc.decimals, req.amountAtomic, req.reference, req.memo)
-        val s = PaymentVerifier.verify(parsed.message, expected, b58)
         val summary = built.getJSONObject("reviewSummary")
         val rent = summary.getLong("ataRentLamports")
-        val ataExists = summary.optBoolean("merchantAtaExists", false)
-        // Worker claim and local decode must agree; otherwise fail closed.
-        check(ataExists != s.createsMerchantAta) { "Worker says ATA exists=$ataExists but tx createsAta=${s.createsMerchantAta}" }
-        val invoiceId = summary.getString("invoiceId")
-        pending = PendingPayment(req, expected, tx, built.getString("lastValidBlockHeight").toLong(), invoiceId)
-        val ataLine = if (s.createsMerchantAta) "merchant USDC account: will be created, rent $rent lamports (paid by you)"
+        // Local verify + independent phone-RPC simulation; throws (nothing to sign) if either cannot complete.
+        val v = coordinator(false).verify(workerBuild(built, summary), req, payer, null)
+        pending = PendingPayment(v)
+        val ataLine = if (v.createsMerchantAta) "merchant USDC account: will be created, rent $rent lamports (paid by you)"
         else "merchant USDC account: exists (no rent)"
-        val review = "REVIEW (devnet, verified locally against QR)\n" +
+        val review = "REVIEW (devnet, verified locally against QR + simulated on phone RPC)\n" +
             "Pay ${SolanaPay.formatAmount(req.amountAtomic, usdc.decimals)} USDC to ${req.recipient.take(4)}…${req.recipient.takeLast(4)}\n" +
             "label=${req.label} memo=${req.memo} ref=${req.reference.take(6)}…\n" +
             "$ataLine\nbase fee 5000 lamports (wallet may add priority fee)\n" +
-            "ixs=${s.instructionCount} size=${tx.size} B invoice=${invoiceId.take(8)}…"
+            "ixs=${v.instructionCount} size=${v.unsignedTx.size} B invoice=${v.invoiceId.take(8)}…"
         Log.i(TAG, review.replace("\n", " | "))
         _uiState.update { it.copy(pendingReview = review) }
     }
@@ -203,20 +208,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(TAG, "QR=$qr")
             val req = SolanaPay.parse(qr, SolanaPay.Network.MAINNET)
             val b = buildVerifiedSwap(req, payer, JSONObject().put("reference", req.reference), inputMint, symbol, decimals)
-            val s = b.s
-            val cap = s.maxInAtomic + (s.maxInAtomic * PRICE_BUFFER_BPS + 9_999) / 10_000
-            pending = b.pending.copyWithCap(cap)
+            val s = b.v
+            val maxIn = checkNotNull(s.maxInAtomic)
+            val quoted = checkNotNull(s.quotedInAtomic)
+            val cap = maxIn + (maxIn * PRICE_BUFFER_BPS + 9_999) / 10_000
+            pending = b.pending.withCap(cap)
             val summary = b.summary
             val rent = summary.getLong("ataRentLamports") + summary.optLong("payerUsdcAtaRentLamports", 0)
             val review = "!! MAINNET: REAL FUNDS !!\n" +
                 "REVIEW (verified locally + simulated on phone RPC: ${PocHttp.rpcLabel(PocHttp.MAINNET_RPC)})\n" +
                 "Merchant ${req.recipient.take(4)}…${req.recipient.takeLast(4)} receives EXACTLY ${SolanaPay.formatAmount(req.amountAtomic, usdc.decimals)} USDC\n" +
-                "You pay with $symbol: quoted ${SolanaPay.formatAmount(s.quotedInAtomic, decimals)}, MAX now ${SolanaPay.formatAmount(s.maxInAtomic, decimals)} (slippage ${s.slippageBps} bps)\n" +
+                "You pay with $symbol: quoted ${SolanaPay.formatAmount(quoted, decimals)}, MAX now ${SolanaPay.formatAmount(maxIn, decimals)} (slippage ${s.slippageBps} bps)\n" +
                 "YOU APPROVE AT MOST ${SolanaPay.formatAmount(cap, decimals)} $symbol (MAX + ${PRICE_BUFFER_BPS} bps price buffer for the few seconds until signing)\n" +
                 "route=${summary.optJSONArray("route")} swapOut=${s.swapOutAtomic}\n" +
                 "fees: base 5000 + priority ${s.priorityFeeLamports} lamports (CU limit ${s.computeUnitLimit}), rent $rent lamports\n" +
-                "simulated: ${b.sim.second} CU, merchant delta ${b.sim.first}\n" +
-                "memo=${req.memo} ref=${req.reference.take(6)}… ixs=${s.instructionCount} ALTs=${s.lookupTables.size} size=${b.pending.unsignedTx.size} B invoice=${b.pending.invoiceId.take(8)}…\n" +
+                "simulated: ${s.simUnitsConsumed} CU, merchant delta ${s.simMerchantDelta}\n" +
+                "memo=${req.memo} ref=${req.reference.take(6)}… ixs=${s.instructionCount} ALTs=${s.lookupTableCount} size=${b.pending.unsignedTx.size} B invoice=${b.pending.invoiceId.take(8)}…\n" +
                 "On Approve the app rebuilds with a FRESH blockhash (~30 s life on mainnet) and only opens the wallet if " +
                 "MAX $symbol <= ${SolanaPay.formatAmount(cap, decimals)} and our priority fee <= $OUR_PRIORITY_CAP_LAMPORTS lamports. Sign within ~20 s."
             Log.i(TAG, review.replace("\n", " | "))
@@ -262,93 +269,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private class SwapBuild(val pending: PendingPayment, val s: SwapVerifier.Summary, val sim: Pair<Long, Long>, val summary: JSONObject)
+    private class SwapBuild(val pending: PendingPayment, val v: VerifiedPayment, val summary: JSONObject)
 
-    /** Worker build + full local verification + independent phone-RPC simulation. Throws on any mismatch. */
+    /** Worker build + full local verification + independent phone-RPC simulation (PaymentCoordinator). Throws on any mismatch. */
     private suspend fun buildVerifiedSwap(
         req: SolanaPay.TransferRequest, payer: String, target: JSONObject, inputMint: String, symbol: String, decimals: Int,
     ): SwapBuild {
-            val usdc = SolanaPay.USDC.getValue(SolanaPay.Network.MAINNET)
-            val built = PocHttp.post(
-                "${PocHttp.WORKER}/v1/payments/build",
-                target.put("payer", payer).put("inputMint", inputMint),
-            )
-            val tx = android.util.Base64.decode(built.getString("transactionBase64"), android.util.Base64.NO_WRAP)
-            val parsed = V0Message.parseTransaction(tx)
-            check(parsed.signatures.size == 1 && parsed.signatures[0].all { it == 0.toByte() }) { "Worker tx must be unsigned" }
-            val summary = built.getJSONObject("reviewSummary")
-            val workerMaxIn = summary.getJSONObject("input").getString("maxInAtomic").toLong()
-
-            // ALT contents from the phone's own RPC (independent of the Worker).
-            val tables = MessageDecoder.decode(parsed.message).lookups.map { b58(it.tableKey) }
-            val lookupTables = fetchLookupTables(tables)
-            val expected = PaymentVerifier.Expected(payer, req.recipient, req.mint, usdc.decimals, req.amountAtomic, req.reference, req.memo)
-            val swapExp = SwapVerifier.SwapExpected(inputMint, workerMaxIn)
-            val s = SwapVerifier.verify(parsed.message, expected, swapExp, lookupTables, b58)
-            val ataExists = summary.optBoolean("merchantAtaExists", false)
-            check(ataExists != s.createsMerchantAta) { "Worker says ATA exists=$ataExists but tx createsAta=${s.createsMerchantAta}" }
-
-            // Independent simulation on the phone's RPC: merchant must receive exactly A.
-            val merchantAta = PaymentVerifier.associatedTokenAddress(req.recipient, req.mint)
-            val sim = independentSimulation(tx, merchantAta, ataExists)
-            check(sim.first == req.amountAtomic) { "independent simulation: merchant delta ${sim.first} != ${req.amountAtomic}" }
-
-            check(s.priorityFeeLamports <= OUR_PRIORITY_CAP_LAMPORTS) { "priority fee ${s.priorityFeeLamports} > cap $OUR_PRIORITY_CAP_LAMPORTS" }
-            val invoiceId = summary.getString("invoiceId")
-            check(!target.has("invoiceId") || target.getString("invoiceId") == invoiceId) { "Worker built a different invoice" }
-            val p = PendingPayment(req, expected, tx, built.getString("lastValidBlockHeight").toLong(), invoiceId, true, swapExp, lookupTables, symbol, decimals)
-            return SwapBuild(p, s, sim, summary)
-    }
-
-    private suspend fun fetchLookupTables(tables: List<String>): Map<String, List<String>> {
-        if (tables.isEmpty()) return emptyMap()
-        val r = PocHttp.rpc("getMultipleAccounts", JSONArray().put(JSONArray(tables)).put(JSONObject().put("encoding", "base64").put("commitment", "confirmed")), PocHttp.MAINNET_RPC) as JSONObject
-        val v = r.getJSONArray("value")
-        return tables.mapIndexed { i, t ->
-            check(!v.isNull(i)) { "ALT $t not found" }
-            val acc = v.getJSONObject(i)
-            check(acc.getString("owner") == "AddressLookupTab1e1111111111111111111111111") { "ALT $t wrong owner" }
-            val data = android.util.Base64.decode(acc.getJSONArray("data").getString(0), android.util.Base64.DEFAULT)
-            check(data.size >= 56 && (data.size - 56) % 32 == 0) { "ALT $t malformed" }
-            t to (56 until data.size step 32).map { b58(data.copyOfRange(it, it + 32)) }
-        }.toMap()
-    }
-
-    /** Returns (merchant USDC delta, units consumed); throws if the simulation fails. */
-    private suspend fun independentSimulation(tx: ByteArray, merchantAta: String, ataExists: Boolean): Pair<Long, Long> {
-        val pre = if (!ataExists) 0L else ((PocHttp.rpc("getTokenAccountBalance", JSONArray().put(merchantAta).put(JSONObject().put("commitment", "confirmed")), PocHttp.MAINNET_RPC) as JSONObject)
-            .getJSONObject("value").getString("amount").toLong())
-        val r = PocHttp.rpc(
-            "simulateTransaction",
-            JSONArray().put(android.util.Base64.encodeToString(tx, android.util.Base64.NO_WRAP)).put(
-                JSONObject().put("encoding", "base64").put("sigVerify", false).put("replaceRecentBlockhash", true).put("commitment", "confirmed")
-                    .put("accounts", JSONObject().put("encoding", "jsonParsed").put("addresses", JSONArray().put(merchantAta))),
-            ),
-            PocHttp.MAINNET_RPC,
-        ) as JSONObject
-        val v = r.getJSONObject("value")
-        check(v.isNull("err")) { "independent simulation failed: ${v.get("err")}" }
-        val post = v.getJSONArray("accounts").getJSONObject(0).getJSONObject("data").getJSONObject("parsed").getJSONObject("info")
-            .getJSONObject("tokenAmount").getString("amount").toLong()
-        return (post - pre) to v.optLong("unitsConsumed")
+        val built = PocHttp.post(
+            "${PocHttp.WORKER}/v1/payments/build",
+            target.put("payer", payer).put("inputMint", inputMint),
+        )
+        val summary = built.getJSONObject("reviewSummary")
+        val workerMaxIn = summary.getJSONObject("input").getString("maxInAtomic").toLong()
+        val v = coordinator(true).verify(workerBuild(built, summary), req, payer, SwapVerifier.SwapExpected(inputMint, workerMaxIn))
+        check(!target.has("invoiceId") || target.getString("invoiceId") == v.invoiceId) { "Worker built a different invoice" }
+        return SwapBuild(PendingPayment(v, true, symbol, decimals), v, summary)
     }
 
     /**
-     * B4 step 2 (explicit user approval): wallet signs only; app re-verifies the SIGNED message
-     * (wallet may prepend ComputeBudget) and then broadcasts to devnet itself.
+     * Step 2 (explicit user approval): wallet signs only; PaymentCoordinator re-verifies the SIGNED message
+     * (wallet may prepend ComputeBudget) and the app then broadcasts through the phone RPC itself.
      */
     fun approveAndPay(host: ComponentActivity) = host.lifecycleScope.launch {
         val approved = pending ?: return@launch
         perform {
             pending = null
             _uiState.update { it.copy(pendingReview = null) }
+            val coordinator = coordinator(approved.mainnet)
             // Mainnet blockhash lives ~150 blocks (~30 s at current speed). Pattern used by MWA dapps:
             // open the wallet session FIRST (authorize screens are not on the clock), then fetch the
             // blockhash / build INSIDE the session right before the sign request. If the user still
             // takes too long, the expired signature is discarded (never sent; it cannot land) and the
             // wallet is asked once more in the same session. Every rebuild must be no worse than what
             // the owner approved (same invoice/merchant/amount enforced by verify; MAX in <= approved).
-            val (p, signedTx) = if (approved.swap != null) withWalletSession(host, approved.expected.payer) {
+            val (p, signed) = if (approved.swap != null) withWalletSession(host, approved.expected.payer) {
                 seekerConnect.transact(host) { auth ->
                     val acct = auth.accounts.firstOrNull()?.address
                     check(acct == approved.expected.payer) { "Wallet account changed ($acct != ${approved.expected.payer})" }
@@ -356,8 +310,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var round = 1
                     while (true) {
                         val fresh = refreshSwap(approved, round)
-                        val signedNow = signTransactions(listOf(fresh.unsignedTx)).single()
-                        val left = blocksLeft(fresh.lastValidBlockHeight, fresh.rpcUrl)
+                        val signedNow = coordinator.sign(fresh.verified, WalletSigner { signTransactions(listOf(it)).single() }, approved.approvedMaxInAtomic)
+                        val left = coordinator.blocksLeft(fresh.lastValidBlockHeight)
                         Log.i(TAG, "SIGN round=$round returned, blocksLeft=$left")
                         if (left > 0 || round >= MAX_SIGN_ROUNDS) return@transact fresh to signedNow
                         Log.i(TAG, "SIGN round=$round EXPIRED in wallet (${-left} blocks late); discarded, NOT sent; asking again")
@@ -366,34 +320,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     @Suppress("UNREACHABLE_CODE") error("unreachable")
                 }
-            } else approved to withWalletSession(host, approved.expected.payer) { seekerConnect.signTransactions(host, listOf(approved.unsignedTx)) }.single()
-            val sentMsg = V0Message.parseTransaction(p.unsignedTx).message
-            val signed = V0Message.parseTransaction(signedTx)
-            check(signed.signatures.size == 1 && signed.signatures[0].any { it != 0.toByte() }) { "wallet returned no signature" }
-            val sig = b58(signed.signatures[0])
-            Log.i(TAG, "SIGNED_TX_B64=" + android.util.Base64.encodeToString(signedTx, android.util.Base64.NO_WRAP))
-            val priorityFee: Long
-            if (p.swap != null) {
-                val diff = try { SwapVerifier.checkSignedAgainstSent(sentMsg, signed.message, p.lookupTables, b58) } catch (e: PaymentVerifier.VerificationException) {
-                    Log.i(TAG, "SIGNED REJECTED (not sent) sig=$sig ${e.message} DIFF=${MessageDecoder.diff(MessageDecoder.decode(sentMsg), MessageDecoder.decode(signed.message), b58).joinToString(" | ")}"); throw e
-                }
-                val s = try { SwapVerifier.verify(signed.message, p.expected, p.swap, p.lookupTables, b58) } catch (e: PaymentVerifier.VerificationException) {
-                    Log.i(TAG, "SIGNED REJECTED (not sent) sig=$sig ${e.message} DIFF=${diff.joinToString(" | ")}"); throw e
-                }
-                priorityFee = s.priorityFeeLamports
-                Log.i(TAG, "SIGNED sig=$sig priorityFee=${s.priorityFeeLamports} cuLimit=${s.computeUnitLimit} cuPrice=${s.computeUnitPriceMicroLamports} DIFF=${diff.joinToString(" | ").ifEmpty { "none" }}")
-            } else {
-                val diff = PaymentVerifier.checkSignedAgainstSent(sentMsg, signed.message, b58)
-                val s = PaymentVerifier.verify(signed.message, p.expected, b58)
-                priorityFee = s.priorityFeeLamports
-                Log.i(TAG, "SIGNED sig=$sig priorityFee=${s.priorityFeeLamports} cuLimit=${s.computeUnitLimit} cuPrice=${s.computeUnitPriceMicroLamports} DIFF=${diff.joinToString(" | ").ifEmpty { "none" }}")
+            } else approved to withWalletSession(host, approved.expected.payer) {
+                coordinator.sign(approved.verified, WalletSigner { seekerConnect.signTransactions(host, listOf(it)).single() }, 0L)
             }
+            val sig = signed.signature
+            val priorityFee = signed.priorityFeeLamports
+            Log.i(TAG, "SIGNED sig=$sig priorityFee=$priorityFee DIFF=${signed.diff.joinToString(" | ").ifEmpty { "none" }}")
 
-            // Blockhash comes from the Worker's RPC (Helius); the public node used here can lag
-            // a few slots and reject it in preflight with BlockhashNotFound. Resending the SAME signed
-            // bytes is safe (same signature, at most one landing), so retry only that error briefly.
-            val sendResult = sendWithBlockhashRetry(signedTx, p.rpcUrl, p.lastValidBlockHeight)
-            check(sendResult == sig) { "RPC returned different signature $sendResult" }
+            // Resending the SAME signed bytes is safe (same signature, at most one landing); the coordinator
+            // retries only BlockhashNotFound (RPC lag) and only while the blockhash can still be valid.
+            coordinator.send(signed, p.lastValidBlockHeight)
             Log.i(TAG, "SENT sig=$sig network=${if (p.mainnet) "mainnet" else "devnet"}")
             val status = awaitConfirmation(sig, p.lastValidBlockHeight, p.rpcUrl)
             Log.i(TAG, "STATUS sig=$sig $status")
@@ -412,45 +348,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             approved.request, approved.expected.payer, JSONObject().put("invoiceId", approved.invoiceId),
             swap.inputMint, approved.swapSymbol, approved.swapDecimals,
         )
-        if (fresh.s.maxInAtomic > approved.approvedMaxInAtomic) {
-            Log.i(TAG, "REFRESH REFUSED round=$round maxIn=${fresh.s.maxInAtomic} > approved cap ${approved.approvedMaxInAtomic}")
-            error("REFRESH REFUSED: MAX ${approved.swapSymbol} ${fresh.s.maxInAtomic} > approved cap ${approved.approvedMaxInAtomic} (price moved); nothing signed. Prepare again and re-review")
+        val freshMaxIn = checkNotNull(fresh.v.maxInAtomic)
+        if (freshMaxIn > approved.approvedMaxInAtomic) {
+            Log.i(TAG, "REFRESH REFUSED round=$round maxIn=$freshMaxIn > approved cap ${approved.approvedMaxInAtomic}")
+            error("REFRESH REFUSED: MAX ${approved.swapSymbol} $freshMaxIn > approved cap ${approved.approvedMaxInAtomic} (price moved); nothing signed. Prepare again and re-review")
         }
-        val left = blocksLeft(fresh.pending.lastValidBlockHeight, fresh.pending.rpcUrl)
+        val left = coordinator(true).blocksLeft(fresh.pending.lastValidBlockHeight)
         check(left > 60) { "fresh blockhash already near expiry ($left blocks left); try again" }
-        Log.i(TAG, "REFRESHED round=$round maxIn=${fresh.s.maxInAtomic} (approved cap ${approved.approvedMaxInAtomic}) priority=${fresh.s.priorityFeeLamports} sim=${fresh.sim} blocksLeft=$left invoice=${fresh.pending.invoiceId.take(8)}")
-        return fresh.pending.copyWithCap(approved.approvedMaxInAtomic)
-    }
-
-    private fun PendingPayment.copyWithCap(cap: Long) = PendingPayment(
-        request, expected, unsignedTx, lastValidBlockHeight, invoiceId, mainnet, swap, lookupTables, swapSymbol, swapDecimals, cap,
-    )
-
-    private suspend fun blocksLeft(lastValidBlockHeight: Long, url: String): Long =
-        lastValidBlockHeight - (PocHttp.rpc("getBlockHeight", JSONArray().put(JSONObject().put("commitment", "confirmed")), url) as Number).toLong()
-
-    private suspend fun sendWithBlockhashRetry(signedTx: ByteArray, url: String, lastValidBlockHeight: Long): String {
-        val b64 = android.util.Base64.encodeToString(signedTx, android.util.Base64.NO_WRAP)
-        val left0 = blocksLeft(lastValidBlockHeight, url)
-        Log.i(TAG, "SEND blocksLeft=$left0 rpc=${PocHttp.rpcLabel(url)}")
-        check(left0 > 0) { "EXPIRED before send (blockhash too old by ${-left0} blocks): NOT sent, no funds spent. Prepare again." }
-        repeat(8) { attempt ->
-            try {
-                return PocHttp.rpc(
-                    "sendTransaction",
-                    JSONArray().put(b64).put(JSONObject().put("encoding", "base64").put("preflightCommitment", "confirmed").put("maxRetries", 5)),
-                    url,
-                ) as String
-            } catch (e: IllegalStateException) {
-                if (e.message?.contains("BlockhashNotFound") != true || attempt == 7) throw e
-                // Retry only while the blockhash can still be valid (RPC lag); past expiry it never lands.
-                val left = blocksLeft(lastValidBlockHeight, url)
-                check(left > 0) { "EXPIRED during send (blockhash too old): NOT landed, no funds spent. Prepare again." }
-                Log.i(TAG, "SEND retry=${attempt + 1} BlockhashNotFound (RPC lag, $left blocks left); resending same signed tx")
-                kotlinx.coroutines.delay(1_500)
-            }
-        }
-        error("unreachable")
+        Log.i(TAG, "REFRESHED round=$round maxIn=$freshMaxIn (approved cap ${approved.approvedMaxInAtomic}) priority=${fresh.v.priorityFeeLamports} sim=${fresh.v.simMerchantDelta}/${fresh.v.simUnitsConsumed} blocksLeft=$left invoice=${fresh.pending.invoiceId.take(8)}")
+        return fresh.pending.withCap(approved.approvedMaxInAtomic)
     }
 
     /** Asks the Worker verifier (source of truth). Retries briefly while the tx is still pending there. */

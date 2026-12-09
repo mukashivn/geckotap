@@ -30,7 +30,111 @@ export interface Deps {
   sleep?: (ms: number) => Promise<void>;
   /** Stage D: CoinGecko market data (key stays in the Worker). */
   market?: MarketService;
+  /** T005: per-isolate request throttle (absent = unlimited, e.g. unit tests). */
+  rateLimiter?: RateLimiter;
+  /** T005: override any LIMITS entry (tests). */
+  limits?: Partial<Limits>;
 }
+
+// --- T005: every bound lives here --------------------------------------------------------
+export interface Limits {
+  /** Max request body, in bytes (not characters). Over = 413 BODY_TOO_LARGE. */
+  maxBodyBytes: number;
+  /** Max entries in POST /v1/options `mints` (quote fan-out). Over = 400 TOO_MANY_MINTS. */
+  maxOptionMints: number;
+  /** Per-client requests per window (CF-Connecting-IP). Over = 429 + Retry-After. */
+  rateMax: number;
+  rateWindowMs: number;
+  /** Max distinct clients tracked per isolate; oldest evicted first. */
+  rateMaxKeys: number;
+  /** Per-attempt upstream timeouts (AbortSignal.timeout). */
+  rpcTimeoutMs: number;
+  jupiterTimeoutMs: number;
+  coingeckoTimeoutMs: number;
+  /** Hard cap on retries after the first attempt, whatever a caller configures. */
+  maxRetries: number;
+  /** Fixed delays between attempts; entry i is used before retry i+1. */
+  rpcRetryDelaysMs: number[];
+  jupiterRetryDelaysMs: number[];
+}
+
+export const LIMITS: Limits = {
+  maxBodyBytes: 4096,
+  maxOptionMints: 8,
+  rateMax: 60,
+  rateWindowMs: 60_000,
+  rateMaxKeys: 5000,
+  rpcTimeoutMs: 8000,
+  jupiterTimeoutMs: 8000,
+  coingeckoTimeoutMs: 4000,
+  maxRetries: 2,
+  rpcRetryDelaysMs: [250, 750],
+  jupiterRetryDelaysMs: [2100], // keyless Jupiter allows 0.5 RPS
+};
+
+const limitsOf = (d: Deps): Limits => ({ ...LIMITS, ...d.limits });
+
+/** Fixed-window counter per client key. In-memory, per isolate: a soft abuse brake, not an auth control. */
+export class RateLimiter {
+  private hits = new Map<string, { start: number; count: number }>();
+  private max: number; private windowMs: number; private maxKeys: number;
+  constructor(o: { max?: number; windowMs?: number; maxKeys?: number } = {}) {
+    this.max = o.max ?? LIMITS.rateMax; this.windowMs = o.windowMs ?? LIMITS.rateWindowMs; this.maxKeys = o.maxKeys ?? LIMITS.rateMaxKeys;
+  }
+  get size() { return this.hits.size; }
+  hit(key: string, now: number): { ok: boolean; retryAfterSec: number } {
+    let e = this.hits.get(key);
+    if (e && now - e.start >= this.windowMs) { this.hits.delete(key); e = undefined; }
+    if (!e) {
+      if (this.hits.size >= this.maxKeys) {
+        for (const [k, v] of this.hits) if (now - v.start >= this.windowMs) this.hits.delete(k);
+        while (this.hits.size >= this.maxKeys) this.hits.delete(this.hits.keys().next().value as string);
+      }
+      e = { start: now, count: 0 };
+      this.hits.set(key, e);
+    }
+    if (e.count < this.max) { e.count++; return { ok: true, retryAfterSec: 0 }; }
+    return { ok: false, retryAfterSec: Math.max(1, Math.ceil((e.start + this.windowMs - now) / 1000)) };
+  }
+}
+
+/** Transient upstream failure: worth another attempt if the budget allows. */
+class Transient extends Error {
+  err: ApiError;
+  constructor(err: ApiError) { super(err.code); this.err = err; }
+}
+
+interface RetryOpts {
+  timeoutMs: number; retryDelaysMs: number[]; sleep: (ms: number) => Promise<void>;
+  timeoutErr: () => ApiError; unreachableErr: () => ApiError; log: (event: string) => void;
+}
+
+/** Run `attempt` with a per-try abort timeout and at most LIMITS.maxRetries fixed-delay retries. */
+async function withRetry<T>(o: RetryOpts, attempt: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const retries = Math.min(o.retryDelaysMs.length, LIMITS.maxRetries);
+  for (let i = 0; ; i++) {
+    let err: ApiError;
+    // Ref'd timer + AbortController (not AbortSignal.timeout, whose timer is unref'd and cannot be tested under a hung fetch).
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(new DOMException('upstream timeout', 'TimeoutError')), o.timeoutMs);
+    try {
+      return await attempt(ctl.signal);
+    } catch (e) {
+      if (e instanceof Transient) err = e.err;
+      else if (e instanceof ApiError) throw e;
+      else if (e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')) { o.log('timeout'); err = o.timeoutErr(); }
+      else { o.log('unreachable'); err = o.unreachableErr(); } // never log e.message: it can embed the URL/key
+    } finally {
+      clearTimeout(timer);
+    }
+    if (i >= retries) throw err;
+    await o.sleep(o.retryDelaysMs[i]);
+  }
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export interface UpstreamOpts { fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void>; timeoutMs?: number; retryDelaysMs?: number[]; }
 
 export interface Jupiter {
   quote(q: Record<string, string>): Promise<any>;
@@ -45,15 +149,24 @@ export const SWAP_INPUTS: Record<string, { symbol: string; decimals: number }> =
   DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263: { symbol: 'BONK', decimals: 5 },
 };
 
-export function httpJupiter(base = 'https://api.jup.ag/swap/v1'): Jupiter {
-  const call = async (path: string, init?: RequestInit) => {
-    const r = await fetch(`${base}${path}`, init);
-    const t = await r.text();
-    if (!r.ok) {
-      console.error('jupiter_http', path.split('?')[0], r.status, t.slice(0, 160));
-      throw new ApiError(502, 'JUPITER_HTTP', { status: r.status });
-    }
-    return JSON.parse(t);
+export function httpJupiter(base = 'https://api.jup.ag/swap/v1', o: UpstreamOpts = {}): Jupiter {
+  const f = o.fetchImpl ?? fetch;
+  const call = (path: string, init?: RequestInit) => {
+    const label = path.split('?')[0]; // path only: query strings carry mints/amounts
+    return withRetry({
+      timeoutMs: o.timeoutMs ?? LIMITS.jupiterTimeoutMs, retryDelaysMs: o.retryDelaysMs ?? LIMITS.jupiterRetryDelaysMs, sleep: o.sleep ?? defaultSleep,
+      timeoutErr: () => new ApiError(504, 'JUPITER_TIMEOUT'), unreachableErr: () => new ApiError(502, 'JUPITER_UNREACHABLE'),
+      log: (ev) => console.error('jupiter_' + ev, label),
+    }, async (signal) => {
+      const r = await f(`${base}${path}`, { ...init, signal });
+      const t = await r.text();
+      if (!r.ok) {
+        console.error('jupiter_http', label, r.status);
+        const err = new ApiError(502, 'JUPITER_HTTP', { status: r.status });
+        throw r.status === 429 || r.status >= 500 ? new Transient(err) : err;
+      }
+      try { return JSON.parse(t); } catch { throw new ApiError(502, 'JUPITER_BAD_RESPONSE'); }
+    });
   };
   return {
     quote: (q) => call(`/quote?${new URLSearchParams(q)}`),
@@ -313,17 +426,22 @@ export async function route(req: Request, d: Deps): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname;
   try {
+    if (d.rateLimiter && p !== '/health') {
+      const key = (req.headers.get('cf-connecting-ip') ?? '').slice(0, 64) || 'unknown';
+      const rl = d.rateLimiter.hit(key, d.now());
+      if (!rl.ok) return Response.json({ code: 'RATE_LIMITED', detail: null }, { status: 429, headers: { 'retry-after': String(rl.retryAfterSec) } });
+    }
     if (req.method === 'GET' && p === '/health') return Response.json({ status: 'ok' });
-    if (req.method === 'POST' && p === '/v1/invoices') return Response.json(await createInvoice(await json(req), d), { status: 201 });
+    if (req.method === 'POST' && p === '/v1/invoices') return Response.json(await createInvoice(await json(req, d), d), { status: 201 });
     if (req.method === 'GET' && p.startsWith('/v1/invoices/')) return Response.json(await getInvoice(p.slice('/v1/invoices/'.length), d));
-    if (req.method === 'POST' && p === '/v1/payments/build') return Response.json(await buildPayment(await json(req), d));
-    if (req.method === 'POST' && p === '/v1/payments/verify') return Response.json(await verifyPayment(await json(req), d));
+    if (req.method === 'POST' && p === '/v1/payments/build') return Response.json(await buildPayment(await json(req, d), d));
+    if (req.method === 'POST' && p === '/v1/payments/verify') return Response.json(await verifyPayment(await json(req, d), d));
     if (req.method === 'GET' && p === '/v1/market') return Response.json(await getMarket(url, d));
-    if (req.method === 'POST' && p === '/v1/options') return Response.json(await getOptions(await json(req), d));
+    if (req.method === 'POST' && p === '/v1/options') return Response.json(await getOptions(await json(req, d), d));
     return Response.json({ code: 'NOT_FOUND' }, { status: 404 });
   } catch (e) {
     if (e instanceof ApiError) return Response.json({ code: e.code, detail: e.detail ?? null }, { status: e.status });
-    console.error('internal', e instanceof Error ? e.message : 'unknown');
+    console.error('internal', e instanceof Error ? e.name : 'unknown'); // message can embed URLs/keys/addresses: never log it
     return Response.json({ code: 'INTERNAL' }, { status: 500 });
   }
 }
@@ -341,37 +459,74 @@ async function getMarket(url: URL, d: Deps) {
 async function getOptions(body: any, d: Deps) {
   if (typeof body !== 'object' || body === null) throw new ApiError(400, 'BAD_JSON');
   if (!d.market) throw new ApiError(503, 'MARKET_NOT_CONFIGURED');
+  // Quote fan-out bound: optional `mints` narrows the swap inputs priced/balance-checked; USDC is always included.
+  let mints: string[] | undefined;
+  if (body.mints !== undefined) {
+    if (!Array.isArray(body.mints)) throw new ApiError(400, 'BAD_FIELD', 'mints');
+    if (body.mints.length > limitsOf(d).maxOptionMints) throw new ApiError(400, 'TOO_MANY_MINTS', limitsOf(d).maxOptionMints);
+    if (body.mints.some((m: unknown) => typeof m !== 'string' || !(m in SWAP_INPUTS))) throw new ApiError(400, 'BAD_FIELD', 'mints');
+    mints = [...new Set<string>(body.mints)];
+  }
   let inv: Invoice | null;
   if (typeof body.invoiceId === 'string') inv = await d.store.getInvoice(body.invoiceId);
   else if (typeof body.reference === 'string' && isPubkey(body.reference)) inv = await d.store.getInvoiceByReference(body.reference);
   else throw new ApiError(400, 'BAD_FIELD', 'invoiceId|reference');
   if (!inv) throw new ApiError(404, 'NOT_FOUND');
   const payer = body.payer === undefined || body.payer === null ? null : pubkey(body.payer, 'payer');
-  return paymentOptions(inv, payer, d.market, d);
+  return paymentOptions(inv, payer, d.market, d, mints);
 }
 
-async function json(req: Request): Promise<unknown> {
-  const t = await req.text();
-  if (t.length > 4096) throw new ApiError(413, 'BODY_TOO_LARGE');
-  try { return JSON.parse(t); } catch { throw new ApiError(400, 'BAD_JSON'); }
+/** Read at most maxBodyBytes (bytes, not chars); refuse early on Content-Length and abort the stream when exceeded. */
+async function json(req: Request, d: Deps): Promise<unknown> {
+  const max = limitsOf(d).maxBodyBytes;
+  const declared = Number(req.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > max) throw new ApiError(413, 'BODY_TOO_LARGE');
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (req.body) {
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) { await reader.cancel().catch(() => {}); throw new ApiError(413, 'BODY_TOO_LARGE'); }
+      chunks.push(value);
+    }
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  try { return JSON.parse(new TextDecoder().decode(buf)); } catch { throw new ApiError(400, 'BAD_JSON'); }
 }
 
-export function httpRpc(urls: Record<Network, string>): Rpc {
+export function httpRpc(urls: Record<Network, string>, o: UpstreamOpts = {}): Rpc {
+  const f = o.fetchImpl ?? fetch;
   return {
     async call(network, method, params) {
       if (!urls[network]) throw new ApiError(503, 'RPC_NOT_CONFIGURED', network);
-      const r = await fetch(urls[network], {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      // Logs carry only network + method name + status: never the URL (embeds API keys), params (addresses) or upstream body.
+      return withRetry({
+        timeoutMs: o.timeoutMs ?? LIMITS.rpcTimeoutMs, retryDelaysMs: o.retryDelaysMs ?? LIMITS.rpcRetryDelaysMs, sleep: o.sleep ?? defaultSleep,
+        timeoutErr: () => new ApiError(504, 'RPC_TIMEOUT', { method }), unreachableErr: () => new ApiError(502, 'RPC_UNREACHABLE', { method }),
+        log: (ev) => console.error('rpc_' + ev, network, method),
+      }, async (signal) => {
+        const r = await f(urls[network], {
+          method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        });
+        if (!r.ok) {
+          console.error('rpc_http', network, method, r.status);
+          const err = new ApiError(502, 'RPC_HTTP', { method, status: r.status });
+          throw r.status === 429 || r.status >= 500 ? new Transient(err) : err;
+        }
+        let j: any;
+        try { j = await r.json(); } catch (e) {
+          if (e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw e;
+          throw new ApiError(502, 'RPC_BAD_RESPONSE', { method });
+        }
+        if (j.error) throw new ApiError(502, 'RPC_ERROR', { method, code: j.error.code });
+        return j.result;
       });
-      if (!r.ok) {
-        const body = (await r.text().catch(() => '')).slice(0, 160);
-        console.error('rpc_http', network, method, r.status, body);
-        throw new ApiError(502, 'RPC_HTTP', { method, status: r.status });
-      }
-      const j: any = await r.json();
-      if (j.error) throw new ApiError(502, 'RPC_ERROR', { method, code: j.error.code });
-      return j.result;
     },
   };
 }
