@@ -55,6 +55,7 @@ dependencies {
     implementation(libs.multimult)
     implementation(libs.seeker.connect)
     implementation(libs.seeker.connect.compose)
+    implementation(libs.zxing.core)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     androidTestImplementation(platform(libs.androidx.compose.bom))

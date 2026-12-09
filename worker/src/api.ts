@@ -21,7 +21,8 @@ export interface Deps {
   randomBytes: (n: number) => Uint8Array;
   allowedNetworks: Network[];
   maxAmountAtomic: bigint;
-  invoiceTtlMs: number;
+  /** Default invoice lifetime when the request has no `expirySeconds` (T009: 600 s). */
+  invoiceTtlMs?: number;
   /** Stage C: Jupiter V1 client (mainnet only). Absent = swap disabled. */
   jupiter?: Jupiter;
   /** Hard cap for mainnet invoices during the POC (default 1 USDC). */
@@ -179,7 +180,18 @@ export class ApiError extends Error {
   constructor(status: number, code: string, detail?: unknown) { super(code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-const U64_MAX = 18446744073709551615n;
+/** Product range for NEW invoices (USDC atomic, 6 decimals): 0.01 to 20 USDC inclusive. Stored invoices are never rewritten. */
+export const PRODUCT_MIN_ATOMIC = 10_000n;
+export const PRODUCT_MAX_ATOMIC = 20_000_000n;
+export const DEFAULT_EXPIRY_SECONDS = 600;
+export const MIN_EXPIRY_SECONDS = 60;
+export const MAX_EXPIRY_SECONDS = 86_400;
+
+function expiryMs(v: unknown, d: Deps): number {
+  if (v === undefined) return d.invoiceTtlMs ?? DEFAULT_EXPIRY_SECONDS * 1000;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < MIN_EXPIRY_SECONDS || v > MAX_EXPIRY_SECONDS) throw new ApiError(400, 'BAD_FIELD', 'expirySeconds');
+  return v * 1000;
+}
 const TEXT_MAX = 64;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
@@ -226,17 +238,25 @@ export async function createInvoice(body: any, d: Deps) {
   const recipient = pubkey(body.recipient, 'recipient');
   if (typeof body.amountAtomic !== 'string' || !/^[1-9][0-9]{0,19}$/.test(body.amountAtomic)) throw new ApiError(400, 'BAD_FIELD', 'amountAtomic');
   const amountAtomic = BigInt(body.amountAtomic);
-  if (amountAtomic > U64_MAX || amountAtomic > d.maxAmountAtomic) throw new ApiError(400, 'AMOUNT_LIMIT', d.maxAmountAtomic.toString());
-  const mainnetCap = d.maxMainnetAmountAtomic ?? 1_000_000n;
-  if (net === 'mainnet' && amountAtomic > mainnetCap) throw new ApiError(400, 'AMOUNT_LIMIT', mainnetCap.toString());
+  // Product range AND every deployment cap apply; the lowest maximum wins (a lower cap is never bypassed).
+  let max = PRODUCT_MAX_ATOMIC;
+  if (d.maxAmountAtomic < max) max = d.maxAmountAtomic;
+  if (net === 'mainnet') {
+    const mainnetCap = d.maxMainnetAmountAtomic ?? 1_000_000n;
+    if (mainnetCap < max) max = mainnetCap;
+  }
+  if (amountAtomic < PRODUCT_MIN_ATOMIC || amountAtomic > max) {
+    throw new ApiError(400, 'AMOUNT_LIMIT', { min: PRODUCT_MIN_ATOMIC.toString(), max: max.toString() });
+  }
   const label = text(body.label, 'label');
   const memo = text(body.memo, 'memo');
+  const ttlMs = expiryMs(body.expirySeconds, d);
   const now = d.now();
   for (let i = 0; i < 3; i++) {
     const inv: Invoice = {
       id: hexId(d), network: net, reference: getAddressDecoder().decode(d.randomBytes(32)),
       recipient, mint: USDC_MINTS[net].mint, amountAtomic, label, memo,
-      createdAt: now, expiresAt: now + d.invoiceTtlMs, status: 'OPEN',
+      createdAt: now, expiresAt: now + ttlMs, status: 'OPEN',
     };
     try {
       await d.store.insertInvoice(inv);

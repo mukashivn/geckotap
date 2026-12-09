@@ -38,7 +38,7 @@ export default {
       randomBytes: (n) => crypto.getRandomValues(new Uint8Array(n)),
       allowedNetworks: allowed,
       maxAmountAtomic: BigInt(env.MAX_AMOUNT_ATOMIC ?? '100000000'),
-      invoiceTtlMs: 15 * 60 * 1000,
+      // invoiceTtlMs omitted: default 600 s unless the request sends a bounded expirySeconds.
       jupiter: env.SWAP_ENABLED === '1' ? httpJupiter() : undefined,
       maxMainnetAmountAtomic: BigInt(env.MAX_MAINNET_AMOUNT_ATOMIC ?? '1000000'),
       computeUnitPriceMicroLamports: BigInt(env.CU_PRICE_MICROLAMPORTS ?? '20000'),

@@ -361,3 +361,111 @@ test('T005 logs are sanitized: RPC URL, key, upstream body, request body never r
     assert.ok(!out.includes(bad), `log leaked ${bad}:\n${out}`);
   }
 });
+
+// --- T007: create range / expiry / old rows ----------------------------------------------
+
+test('T007 amount range: 9999 and 20000001 refused, 10000 and 20000000 accepted (atomic, inclusive)', async () => {
+  const d = deps();
+  for (const [atomic, ok] of [['9999', false], ['10000', true], ['10001', true], ['20000000', true], ['20000001', false]]) {
+    const { status, body } = await mkInvoice(d, { amountAtomic: atomic });
+    if (ok) {
+      assert.equal(status, 201, atomic);
+      assert.equal(body.amountAtomic, atomic);
+      assert.equal(parseTransferRequest(body.qr, 'devnet').amountAtomic, BigInt(atomic));
+    } else {
+      assert.equal(status, 400, atomic);
+      assert.equal(body.code, 'AMOUNT_LIMIT', atomic);
+    }
+  }
+  assert.equal(d.store.invoices.size, 3, 'refused amounts store nothing');
+});
+
+test('T007 range detail tells the client the product bounds', async () => {
+  const d = deps();
+  const low = await mkInvoice(d, { amountAtomic: '9999' });
+  assert.deepEqual(low.body.detail, { min: '10000', max: '20000000' });
+  const high = await mkInvoice(d, { amountAtomic: '20000001' });
+  assert.deepEqual(high.body.detail, { min: '10000', max: '20000000' });
+});
+
+test('T007 lower deployment caps are never bypassed by the product range', async () => {
+  const d = deps({ maxAmountAtomic: 50_000n });
+  assert.equal((await mkInvoice(d, { amountAtomic: '50000' })).status, 201);
+  const over = await mkInvoice(d, { amountAtomic: '50001' });
+  assert.equal(over.status, 400);
+  assert.equal(over.body.code, 'AMOUNT_LIMIT');
+  assert.deepEqual(over.body.detail, { min: '10000', max: '50000' });
+
+  const m = deps({ allowedNetworks: ['devnet', 'mainnet'], maxMainnetAmountAtomic: 30_000n });
+  assert.equal((await mkInvoice(m, { network: 'mainnet', amountAtomic: '30000' })).status, 201);
+  const mainOver = await mkInvoice(m, { network: 'mainnet', amountAtomic: '30001' });
+  assert.equal(mainOver.status, 400);
+  assert.equal(mainOver.body.code, 'AMOUNT_LIMIT');
+  assert.equal(mainOver.body.detail.max, '30000');
+  // same amount on devnet is not subject to the mainnet cap
+  assert.equal((await mkInvoice(m, { amountAtomic: '30001' })).status, 201);
+
+  // release cap raised to the product maximum: exactly 20 USDC, no more
+  const full = deps({ allowedNetworks: ['mainnet'], maxMainnetAmountAtomic: 20_000_000n });
+  assert.equal((await mkInvoice(full, { network: 'mainnet', amountAtomic: '20000000' })).status, 201);
+  assert.equal((await mkInvoice(full, { network: 'mainnet', amountAtomic: '20000001' })).body.code, 'AMOUNT_LIMIT');
+});
+
+test('T007 expiry: default 600 s, bounded expirySeconds, absolute deadline computed by the Worker', async () => {
+  const d = deps({ invoiceTtlMs: undefined });
+  const def = await mkInvoice(d);
+  assert.equal(Date.parse(def.body.expiresAt) - Date.parse(def.body.createdAt), 600_000);
+
+  for (const [secs, ms] of [[60, 60_000], [600, 600_000], [900, 900_000], [86_400, 86_400_000]]) {
+    const { status, body } = await mkInvoice(d, { expirySeconds: secs });
+    assert.equal(status, 201, String(secs));
+    assert.equal(Date.parse(body.expiresAt) - Date.parse(body.createdAt), ms, String(secs));
+  }
+  for (const bad of [0, 59, 86_401, -1, 1.5, '600', null, Number.NaN, 1e12]) {
+    const { status, body } = await mkInvoice(d, { expirySeconds: bad });
+    assert.equal(status, 400, String(bad));
+    assert.equal(body.code, 'BAD_FIELD', String(bad));
+    assert.equal(body.detail, 'expirySeconds', String(bad));
+  }
+});
+
+test('T007 expiry is honoured: OPEN projects to EXPIRED at the deadline and build refuses', async () => {
+  const d = deps();
+  const { body } = await mkInvoice(d, { expirySeconds: 60 });
+  d.advance(59_999);
+  assert.equal((await (await route(get(`/v1/invoices/${body.id}`), d)).json()).status, 'OPEN');
+  d.advance(1);
+  assert.equal((await (await route(get(`/v1/invoices/${body.id}`), d)).json()).status, 'EXPIRED');
+  const r = await route(post('/v1/payments/build', { invoiceId: body.id, payer: PAYER, inputMint: DEVNET_USDC }), d);
+  assert.equal((await r.json()).code, 'INVOICE_EXPIRED');
+});
+
+test('T007 old rows: invoices stored before the range/expiry change stay readable and buildable', async () => {
+  const d = deps();
+  // POC-era row: 0.005 USDC (below the new minimum), 15 min lifetime, created 1 min ago
+  const createdAt = d.now() - 60_000;
+  const old = {
+    id: 'ab'.repeat(16), network: 'devnet', reference: '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU', recipient: MERCHANT,
+    mint: DEVNET_USDC, amountAtomic: 5000n, label: 'old', memo: null, createdAt, expiresAt: createdAt + 900_000, status: 'OPEN',
+  };
+  await d.store.insertInvoice(old);
+  const got = await route(get(`/v1/invoices/${old.id}`), d);
+  assert.equal(got.status, 200);
+  const view = await got.json();
+  assert.equal(view.amountAtomic, '5000', 'terms are not rewritten to fit the new range');
+  assert.equal(Date.parse(view.expiresAt), createdAt + 900_000, 'old deadline is kept');
+  assert.equal(parseTransferRequest(view.qr, 'devnet').amountAtomic, 5000n);
+  const built = await route(post('/v1/payments/build', { invoiceId: old.id, payer: PAYER, inputMint: DEVNET_USDC }), d);
+  assert.equal(built.status, 200, 'an old open invoice can still be paid');
+  // new creation still enforces the minimum
+  assert.equal((await mkInvoice(d, { amountAtomic: '5000' })).body.code, 'AMOUNT_LIMIT');
+});
+
+test('T007 changing deployment TTL default does not move stored invoices', async () => {
+  const d = deps({ invoiceTtlMs: 900_000 });
+  const { body } = await mkInvoice(d);
+  const same = { ...d, invoiceTtlMs: 60_000 };
+  const again = await (await route(get(`/v1/invoices/${body.id}`), same)).json();
+  assert.equal(again.expiresAt, body.expiresAt);
+  assert.equal(again.amountAtomic, body.amountAtomic);
+});

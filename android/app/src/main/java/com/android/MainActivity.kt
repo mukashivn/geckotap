@@ -16,7 +16,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
@@ -37,9 +44,39 @@ class MainActivity : ComponentActivity() {
             AndroidTheme {
                 val viewModel: MainViewModel = viewModel()
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
+                val receiveVm: ReceiveViewModel = viewModel()
+                val receive by receiveVm.state.collectAsStateWithLifecycle()
+                var inReceive by rememberSaveable { mutableStateOf(false) }
+                val network = if (state.mainnet) Network.MAINNET else Network.DEVNET
+
+                // Resume verification whenever the app returns to the foreground; stop while hidden.
+                val owner = LocalLifecycleOwner.current
+                DisposableEffect(owner, state.address) {
+                    val obs = LifecycleEventObserver { _, e ->
+                        val wallet = state.address
+                        if (e == Lifecycle.Event.ON_START && wallet != null) receiveVm.startPolling(wallet)
+                        if (e == Lifecycle.Event.ON_STOP) receiveVm.stopPolling()
+                    }
+                    owner.lifecycle.addObserver(obs)
+                    onDispose { owner.lifecycle.removeObserver(obs) }
+                }
 
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    WalletScreen(
+                    val wallet = state.address
+                    if (inReceive && wallet != null) {
+                        val inv = receive.invoice
+                        if (inv != null) InvoiceQrScreen(
+                            invoice = inv,
+                            onCancel = { receiveVm.cancelLocally() },
+                            onNew = { receiveVm.newRequest() },
+                            modifier = Modifier.padding(innerPadding),
+                        ) else ReceiveScreen(
+                            connectedWallet = wallet, network = network, busy = receive.busy, error = receive.error,
+                            onCreate = { amount, recipient, label -> receiveVm.create(wallet, network, amount, recipient, label) },
+                            onBack = { receiveVm.clearError(); inReceive = false },
+                            modifier = Modifier.padding(innerPadding),
+                        )
+                    } else WalletScreen(
                         state = state,
                         onConnect = { viewModel.connect(this) },
                         onSignMessage = { viewModel.signMessage(this, "Hello from Android!") },
@@ -53,6 +90,7 @@ class MainActivity : ComponentActivity() {
                         onSwapUsdt = { viewModel.prepareMainnetSwap("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "USDT", 6) },
                         onDisconnect = { viewModel.disconnect() },
                         onOptions = { viewModel.paymentOptions() },
+                        onReceive = { inReceive = true },
                         modifier = Modifier.padding(innerPadding),
                     )
                 }
@@ -78,6 +116,7 @@ fun WalletScreen(
     onSwapSol: () -> Unit = {},
     onSwapUsdt: () -> Unit = {},
     onOptions: () -> Unit = {},
+    onReceive: () -> Unit = {},
 ) {
     Column(
         modifier = modifier
@@ -102,6 +141,9 @@ fun WalletScreen(
                 text = "Connected: ${state.address.take(4)}…${state.address.takeLast(4)}",
                 style = MaterialTheme.typography.bodyLarge,
             )
+            Button(onClick = onReceive, enabled = !state.isLoading) {
+                Text("Receive: request USDC payment")
+            }
             Button(onClick = onSignMessage, enabled = !state.isLoading) {
                 Text("Sign message")
             }

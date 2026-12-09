@@ -11,6 +11,7 @@ kotlin = "2.4.10"
 lifecycle = "2.11.0"
 multimult = "0.2.6"
 seekerConnect = "0.2.0"
+zxing = "3.5.3"
 
 [libraries]
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
@@ -31,6 +32,7 @@ androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "l
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 multimult = { group = "io.github.funkatronics", name = "multimult", version.ref = "multimult" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 seeker-connect = { group = "com.solanamobile", name = "seeker-connect", version.ref = "seekerConnect" }
 seeker-connect-compose = { group = "com.solanamobile", name = "seeker-connect-compose", version.ref = "seekerConnect" }
 
