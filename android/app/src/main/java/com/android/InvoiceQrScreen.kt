@@ -97,7 +97,7 @@ fun InvoiceQrScreen(
         InvoiceStatus.EXPIRED -> "Request expired. A payment sent before the deadline may still appear." to WarnAmber
     }
     val done = invoice.status == InvoiceStatus.FINALIZED
-    val flagged = invoice.receipts.any { it.late || it.duplicate }
+    val flagged = invoice.receipts.any { it.late || it.duplicate || it.timingUnknown }
 
     Column(
         modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -110,7 +110,7 @@ fun InvoiceQrScreen(
         QrCode(invoice.qr, Modifier.size(280.dp))
         Text(statusText, color = statusColor, textAlign = TextAlign.Center, fontWeight = FontWeight.Medium)
         if (waiting) Text("Expires in %d:%02d".format(left / 60, left % 60), color = TextMuted)
-        if (flagged) Text("Late or duplicate payment detected. It needs manual reconciliation; it is not counted as credit.", color = WarnAmber, textAlign = TextAlign.Center)
+        if (flagged) Text("A late, duplicate or untimed payment was detected. It is recorded and needs manual reconciliation; it is not counted as credit.", color = WarnAmber, textAlign = TextAlign.Center)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = { shareText(context, invoice.qr) }, modifier = Modifier.weight(1f)) { Text("Share") }
             if (done) OutlinedButton(onClick = onNew, modifier = Modifier.weight(1f)) { Text("New request") }

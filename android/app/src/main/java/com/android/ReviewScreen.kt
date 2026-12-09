@@ -87,6 +87,7 @@ fun ReviewScreen(
                 val receipt = stage.receipt
                 Text(if (receipt?.commitment == Commitment.FINALIZED) "Payment complete" else "Payment sent", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                 Text(stage.message)
+                receipt?.let { PaymentRecovery.flagNote(it) }?.let { Text(it, color = WarnAmber, fontSize = 12.sp) }
                 if (receipt != null) Panel {
                     Text("Receipt", color = TextMuted, fontSize = 12.sp)
                     Text("${ReviewModel.display(receipt.merchantCreditAtomic)} USDC credited to the merchant")
@@ -96,12 +97,6 @@ fun ReviewScreen(
                 }
                 Text(stage.explorerUrl, color = TextMuted, fontSize = 11.sp)
                 Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
-            }
-            is PayStage.Failed -> {
-                Text("Not paid", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text(stage.message, color = WarnAmber)
-                if (stage.canReview) Button(onClick = onReview, modifier = Modifier.fillMaxWidth()) { Text("Review again") }
-                OutlinedButton(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Close") }
             }
             else -> Unit
         }

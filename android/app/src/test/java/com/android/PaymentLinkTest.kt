@@ -38,15 +38,39 @@ class PaymentLinkTest {
     @Test
     fun wrongMintIsRejected() {
         assertEquals("MINT_NOT_ALLOWED", invalid(link(mint = "So11111111111111111111111111111111111111112")).code)
-        assertEquals("MINT_NOT_ALLOWED", invalid(link(mint = mainUsdc), Network.DEVNET).code)
+        assertEquals("WRONG_NETWORK", invalid(link(mint = mainUsdc), Network.DEVNET).code)
         assertEquals("MISSING_SPL_TOKEN", invalid("solana:$merchant?amount=0.1&reference=$reference").code)
     }
 
     @Test
     fun wrongNetworkIsRejectedOnBothNetworks() {
-        assertEquals("MINT_NOT_ALLOWED", invalid(link(mint = devUsdc), Network.MAINNET).code)
-        assertEquals("MINT_NOT_ALLOWED", invalid(link(mint = mainUsdc), Network.DEVNET).code)
+        assertEquals("WRONG_NETWORK", invalid(link(mint = devUsdc), Network.MAINNET).code)
+        assertEquals("WRONG_NETWORK", invalid(link(mint = mainUsdc), Network.DEVNET).code)
         assertTrue(PayLink.parse(link(mint = mainUsdc), Network.MAINNET) is PayLink.Result.Valid)
+    }
+
+    @Test
+    fun usdcOfTheOtherNetworkIsWrongNetworkWithSwitchHint() {
+        val onDevnet = invalid(link(mint = mainUsdc), Network.DEVNET)
+        assertEquals("WRONG_NETWORK", onDevnet.code)
+        assertTrue(onDevnet.message, onDevnet.message.contains("Mainnet") && onDevnet.message.contains("Devnet") && onDevnet.message.contains("Switch"))
+        val onMainnet = invalid(link(mint = devUsdc), Network.MAINNET)
+        assertEquals("WRONG_NETWORK", onMainnet.code)
+        assertTrue(onMainnet.message, onMainnet.message.contains("Devnet") && onMainnet.message.contains("Mainnet"))
+        // Any other mint stays a plain "not USDC" rejection.
+        assertEquals("MINT_NOT_ALLOWED", invalid(link(mint = "So11111111111111111111111111111111111111112")).code)
+        assertEquals(FailureKind.WRONG_NETWORK, PaymentStatus.linkFailure("WRONG_NETWORK"))
+    }
+
+    @Test
+    fun expiredOrClosedRequestGetsItsOwnMessageNotAConnectionError() {
+        assertEquals(null, PaymentStatus.requestClosedMessage("OPEN"))
+        val expired = PaymentStatus.requestClosedMessage("EXPIRED")!!
+        assertTrue(expired, expired.contains("expired") && !expired.contains("connection"))
+        for (s in listOf("PAID", "CLOSED", "CANCELLED")) {
+            val m = PaymentStatus.requestClosedMessage(s)!!
+            assertTrue(m, m.contains("no longer open") && !m.contains("connection"))
+        }
     }
 
     @Test

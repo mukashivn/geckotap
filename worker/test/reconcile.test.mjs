@@ -47,7 +47,7 @@ test('real T04 payment: discovered by reference, credited once, FINALIZED', asyn
   assert.equal(body.paid, true);
   assert.equal(body.status, 'FINALIZED');
   assert.equal(body.receipts.length, 1);
-  assert.deepEqual({ ...body.receipts[0], verifiedAt: null }, { signature: SIG, slot: 530768446, amountAtomic: '100000', commitment: 'finalized', duplicate: false, late: false, verifiedAt: null });
+  assert.deepEqual({ ...body.receipts[0], verifiedAt: null }, { signature: SIG, slot: 530768446, amountAtomic: '100000', commitment: 'finalized', duplicate: false, late: false, timingUnknown: false, verifiedAt: null });
   assert.equal(body.requiresReconciliation, false);
 });
 
@@ -90,6 +90,61 @@ test('T20: payment landing after expiry is recorded as late, not auto-credited',
   assert.equal(b.receipts[0].late, true);
   assert.equal(b.requiresReconciliation, true);
   assert.equal(b.status, 'EXPIRED');
+});
+
+test('T20: absent candidate: nothing under the reference stays OPEN, no receipts, nothing rejected', async () => {
+  const d = setup({ listed: [] });
+  const b = (await verify(d)).body;
+  assert.equal(b.paid, false);
+  assert.equal(b.status, 'OPEN');
+  assert.deepEqual(b.receipts, []);
+  assert.deepEqual(b.rejected, []);
+  assert.deepEqual(b.pending, []);
+  assert.equal(b.requiresReconciliation, false);
+});
+
+test('T20: duplicate signature (listed twice and supplied by client) yields one receipt, no duplicate flag', async () => {
+  const d = setup({ listed: [{ signature: SIG, confirmationStatus: 'finalized' }, { signature: SIG, confirmationStatus: 'finalized' }] });
+  const b = (await verify(d, { invoiceId: 'a'.repeat(32), signature: SIG })).body;
+  assert.equal(b.paid, true);
+  assert.equal(b.receipts.length, 1);
+  assert.equal(b.duplicates, 0);
+  assert.equal(b.requiresReconciliation, false);
+});
+
+test('T20: unknown block time is never proof of timeliness: recorded, flagged, not auto-credited, no invented timestamp', async () => {
+  const noTime = structuredClone(fx.tx);
+  noTime.blockTime = null;
+  const d = setup({ txs: { [SIG]: noTime } });
+  const b = (await verify(d)).body;
+  assert.equal(b.paid, false);
+  assert.equal(b.receipts.length, 1);
+  assert.equal(b.receipts[0].timingUnknown, true);
+  assert.equal(b.receipts[0].late, false);
+  assert.equal(b.requiresReconciliation, true);
+  assert.equal(b.status, 'OPEN');
+  assert.equal(d.store.receipts[0].timingUnknown, true);
+});
+
+test('T20: known block time is not flagged timing-unknown', async () => {
+  const b = (await verify(setup())).body;
+  assert.equal(b.receipts[0].timingUnknown, false);
+});
+
+test('T20: late duplicate: valid on-time payment plus a later one after expiry keeps both, credits once', async () => {
+  const d = setup({
+    expiresAt: BLOCK_MS + 1_000,
+    txs: { [SIG]: fx.tx, [SIG2]: { ...structuredClone(fx.tx), slot: fx.tx.slot + 10, blockTime: fx.tx.blockTime + 30 } },
+  });
+  await verify(d);
+  d.listed = [{ signature: SIG2, confirmationStatus: 'finalized' }, { signature: SIG, confirmationStatus: 'finalized' }];
+  const b = (await verify(d)).body;
+  assert.equal(b.paid, true);
+  assert.equal(b.receipts.length, 2);
+  const second = b.receipts.find((r) => r.signature === SIG2);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.late, true);
+  assert.equal(b.requiresReconciliation, true);
 });
 
 test('T17: unrelated or wrong transactions under the reference are rejected, not credited', async () => {

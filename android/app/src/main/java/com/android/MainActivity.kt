@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
                 var scanError by rememberSaveable { mutableStateOf<String?>(null) }
                 val network = if (state.mainnet) Network.MAINNET else Network.DEVNET
                 // A payment resumed after a restart or a foreground return must be visible.
-                LaunchedEffect(pay.stage) { if (pay.stage is PayStage.Working || pay.stage is PayStage.Done) inPay = true }
+                LaunchedEffect(pay.stage) { if (pay.stage is PayStage.Working || pay.stage is PayStage.Done || pay.stage is PayStage.Waiting) inPay = true }
 
                 // External solana: link: same strict validation as paste/camera, then the normal Pay flow.
                 val link = incomingLink
@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity() {
                             receiveVm.startPolling(wallet)
                             payVm.resume(wallet, network)
                         }
-                        if (e == Lifecycle.Event.ON_STOP) receiveVm.stopPolling()
+                        if (e == Lifecycle.Event.ON_STOP) { receiveVm.stopPolling(); payVm.stop() }
                     }
                     owner.lifecycle.addObserver(obs)
                     onDispose { owner.lifecycle.removeObserver(obs) }
@@ -128,6 +128,22 @@ class MainActivity : ComponentActivity() {
                                 onBack = back,
                                 modifier = Modifier.padding(innerPadding),
                             )
+                            is PayStage.Failed, is PayStage.Waiting -> {
+                                val view = if (stage is PayStage.Failed) stage.view else (stage as PayStage.Waiting).view
+                                PaymentStatusScreen(
+                                    view = view, network = network, explorerUrl = (stage as? PayStage.Waiting)?.explorerUrl,
+                                    onAction = { action ->
+                                        when (action) {
+                                            StatusAction.REVIEW_AGAIN, StatusAction.TRY_AGAIN ->
+                                                if (wallet != null) payVm.reviewAgain(wallet, network) else payVm.backToRequest(network, wallet)
+                                            StatusAction.SCAN_AGAIN -> { payVm.reset(); inPay = false; scanError = null; inScan = true }
+                                            StatusAction.CHECK_AGAIN -> if (wallet != null) payVm.checkAgain(wallet, network)
+                                            StatusAction.CLOSE -> back()
+                                        }
+                                    },
+                                    modifier = Modifier.padding(innerPadding),
+                                )
+                            }
                             else -> ReviewScreen(
                                 stage = stage, network = network,
                                 onApprove = { if (wallet != null) payVm.approve(viewModel.walletSessions(this), wallet, network) },

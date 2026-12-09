@@ -95,6 +95,7 @@ object ReceiveModel {
                 payer = null, debitAtomic = null, debitMint = null, chainFeeLamports = null,
                 duplicate = r.getBoolean("duplicate"), late = r.getBoolean("late"),
                 verifiedAtMs = Instant.parse(r.getString("verifiedAt")).toEpochMilli(),
+                timingUnknown = r.optBoolean("timingUnknown", false),
             )
         }
     }

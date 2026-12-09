@@ -42,6 +42,8 @@ export interface Receipt {
   commitment: 'confirmed' | 'finalized';
   duplicate: boolean;
   late: boolean;
+  /** Chain returned no block time: timeliness unproven, needs reconciliation, never auto-credited. */
+  timingUnknown: boolean;
   verifiedAt: number;
 }
 
@@ -144,10 +146,10 @@ export class D1Store implements Store {
   async recordReceipt(r: Omit<Receipt, 'duplicate'>): Promise<RecordOutcome> {
     // Single statement => atomic in D1/SQLite: duplicate flag computed in the same write.
     const res = await this.db.prepare(
-      `INSERT INTO receipts (network, signature, invoice_id, slot, amount_atomic, recipient, commitment, duplicate, late, verified_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COUNT(*) > 0 FROM receipts WHERE invoice_id = ? AND duplicate = 0), ?, ?)
+      `INSERT INTO receipts (network, signature, invoice_id, slot, amount_atomic, recipient, commitment, duplicate, late, timing_unknown, verified_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COUNT(*) > 0 FROM receipts WHERE invoice_id = ? AND duplicate = 0), ?, ?, ?)
        ON CONFLICT (network, signature) DO NOTHING`,
-    ).bind(r.network, r.signature, r.invoiceId, r.slot, r.amountAtomic.toString(), r.recipient, r.commitment, r.invoiceId, r.late ? 1 : 0, r.verifiedAt).run();
+    ).bind(r.network, r.signature, r.invoiceId, r.slot, r.amountAtomic.toString(), r.recipient, r.commitment, r.invoiceId, r.late ? 1 : 0, r.timingUnknown ? 1 : 0, r.verifiedAt).run();
     const row = await this.db.prepare('SELECT * FROM receipts WHERE network = ? AND signature = ?').bind(r.network, r.signature).first<ReceiptRow>();
     const receipt = rowToReceipt(row!);
     if ((res.meta?.changes ?? 0) === 1) return { kind: 'inserted', receipt };
@@ -168,13 +170,13 @@ export class D1Store implements Store {
 
 interface ReceiptRow {
   network: Network; signature: string; invoice_id: string; slot: number; amount_atomic: string; recipient: string;
-  commitment: 'confirmed' | 'finalized'; duplicate: number; late: number; verified_at: number;
+  commitment: 'confirmed' | 'finalized'; duplicate: number; late: number; timing_unknown?: number; verified_at: number;
 }
 
 function rowToReceipt(r: ReceiptRow): Receipt {
   return {
     network: r.network, signature: r.signature, invoiceId: r.invoice_id, slot: r.slot, amountAtomic: BigInt(r.amount_atomic),
-    recipient: r.recipient, commitment: r.commitment, duplicate: r.duplicate === 1, late: r.late === 1, verifiedAt: r.verified_at,
+    recipient: r.recipient, commitment: r.commitment, duplicate: r.duplicate === 1, late: r.late === 1, timingUnknown: r.timing_unknown === 1, verifiedAt: r.verified_at,
   };
 }
 

@@ -649,7 +649,7 @@ const SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 function receiptView(r: Receipt) {
   return {
     signature: r.signature, slot: r.slot, amountAtomic: r.amountAtomic.toString(), commitment: r.commitment,
-    duplicate: r.duplicate, late: r.late, verifiedAt: new Date(r.verifiedAt).toISOString(),
+    duplicate: r.duplicate, late: r.late, timingUnknown: r.timingUnknown, verifiedAt: new Date(r.verifiedAt).toISOString(),
   };
 }
 
@@ -683,11 +683,13 @@ export async function verifyPayment(body: any, d: Deps) {
       else rejected.push({ signature: sig, code: v.code });
       continue;
     }
-    const late = v.blockTime !== null && v.blockTime * 1000 > inv.expiresAt;
+    // Missing block time is not proof of timeliness: keep the receipt, flag it, never invent a timestamp.
+    const timingUnknown = v.blockTime === null || v.blockTime === undefined;
+    const late = !timingUnknown && v.blockTime! * 1000 > inv.expiresAt;
     const commitment = conf === 'finalized' ? 'finalized' : 'confirmed';
     const out = await d.store.recordReceipt({
       network: inv.network, signature: sig, invoiceId: inv.id, slot: v.slot, amountAtomic: v.amountAtomic,
-      recipient: inv.recipient, commitment, late, verifiedAt: d.now(),
+      recipient: inv.recipient, commitment, late, timingUnknown, verifiedAt: d.now(),
     });
     if (out.kind === 'signature_used_elsewhere') rejected.push({ signature: sig, code: 'SIGNATURE_USED_BY_OTHER_INVOICE' });
     else if (out.kind === 'existing' && commitment === 'finalized' && out.receipt.commitment !== 'finalized') {
@@ -695,9 +697,9 @@ export async function verifyPayment(body: any, d: Deps) {
     }
   }
 
-  // Credit = first non-duplicate, non-late receipt. Late payments are recorded but need manual reconciliation.
+  // Credit = first non-duplicate receipt with proven on-time landing. Late and unknown-timing receipts are recorded but need manual reconciliation.
   const receipts = await d.store.listReceipts(inv.id);
-  const credit = receipts.find((r) => !r.duplicate && !r.late);
+  const credit = receipts.find((r) => !r.duplicate && !r.late && !r.timingUnknown);
   if (credit) {
     const to = credit.commitment === 'finalized' ? 'FINALIZED' : 'CONFIRMED';
     await d.store.setInvoiceStatus(inv.id, to === 'FINALIZED' ? ['OPEN', 'PENDING', 'CONFIRMED'] : ['OPEN', 'PENDING'], to);
@@ -710,7 +712,7 @@ export async function verifyPayment(body: any, d: Deps) {
     paid: credit !== undefined,
     receipts: receipts.map(receiptView),
     duplicates: receipts.filter((r) => r.duplicate).length,
-    requiresReconciliation: receipts.some((r) => r.late || r.duplicate),
+    requiresReconciliation: receipts.some((r) => r.late || r.duplicate || r.timingUnknown),
     rejected,
     pending,
   };

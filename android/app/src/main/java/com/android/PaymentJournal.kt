@@ -103,6 +103,8 @@ data class JournalReceipt(
     val duplicate: Boolean,
     val late: Boolean,
     val verifiedAtMs: Long,
+    /** The chain gave no block time: timeliness is unproven, so the receipt is flagged for manual reconciliation. */
+    val timingUnknown: Boolean = false,
 )
 
 /** Device-only preferences. Slippage policy is read-only (not stored). */
@@ -195,6 +197,7 @@ class PaymentJournal(private val storage: JournalStorage) {
             chainFeeLamports = receipt.chainFeeLamports ?: old.chainFeeLamports,
             duplicate = old.duplicate || receipt.duplicate,
             late = old.late || receipt.late,
+            timingUnknown = old.timingUnknown || receipt.timingUnknown,
         )
     }
 
@@ -293,13 +296,13 @@ private fun JSONObject.toAttempt() = JournalAttempt(
 private fun JournalReceipt.toJson() = JSONObject().put("network", network.name).put("signature", signature).put("invoiceId", invoiceId).put("wallet", wallet)
     .putNullable("slot", slot).put("merchantCreditAtomic", merchantCreditAtomic.toString()).put("commitment", commitment.name)
     .putNullable("payer", payer).putNullable("debitAtomic", debitAtomic?.toString()).putNullable("debitMint", debitMint)
-    .putNullable("chainFeeLamports", chainFeeLamports).put("duplicate", duplicate).put("late", late).put("verifiedAtMs", verifiedAtMs)
+    .putNullable("chainFeeLamports", chainFeeLamports).put("duplicate", duplicate).put("late", late).put("verifiedAtMs", verifiedAtMs).put("timingUnknown", timingUnknown)
 
 private fun JSONObject.toReceipt() = JournalReceipt(
     Network.valueOf(getString("network")), getString("signature"), getString("invoiceId"), getString("wallet"),
     optLongOrNull("slot"), getString("merchantCreditAtomic").toLong(), Commitment.valueOf(getString("commitment")),
     optStr("payer"), optStr("debitAtomic")?.toLong(), optStr("debitMint"), optLongOrNull("chainFeeLamports"),
-    getBoolean("duplicate"), getBoolean("late"), getLong("verifiedAtMs"),
+    getBoolean("duplicate"), getBoolean("late"), getLong("verifiedAtMs"), optBoolean("timingUnknown", false),
 )
 
 private fun JournalPreferences.toJson() = JSONObject().put("onboardingDone", onboardingDone).put("startTab", startTab.name)

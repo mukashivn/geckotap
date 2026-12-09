@@ -20,7 +20,11 @@ object PayLink {
         val req = try {
             SolanaPay.parse(s, if (network == Network.MAINNET) SolanaPay.Network.MAINNET else SolanaPay.Network.DEVNET)
         } catch (e: SolanaPay.SolanaPayException) {
-            return Result.Invalid(e.code, message(e.code, network))
+            // USDC of the other network is a network mismatch (actionable), any other mint is just not USDC.
+            val other = if (network == Network.MAINNET) SolanaPay.Network.DEVNET else SolanaPay.Network.MAINNET
+            val otherMint = SolanaPay.USDC.getValue(other).mint
+            val code = if (e.code == "MINT_NOT_ALLOWED" && e.message.orEmpty().contains(otherMint)) "WRONG_NETWORK" else e.code
+            return Result.Invalid(code, message(code, network))
         }
         if (req.amountAtomic < ReceiveModel.MIN_ATOMIC || req.amountAtomic > ReceiveModel.MAX_ATOMIC) {
             return Result.Invalid("AMOUNT_OUT_OF_RANGE", "The amount must be between 0.01 and 20 USDC.")
@@ -36,6 +40,11 @@ object PayLink {
         "MISSING_AMOUNT" -> "This link has no amount."
         "MISSING_SPL_TOKEN", "MINT_NOT_ALLOWED" ->
             "This link is not a USDC payment on ${if (network == Network.MAINNET) "Mainnet" else "Devnet"}."
+        "WRONG_NETWORK" -> {
+            val current = if (network == Network.MAINNET) "Mainnet" else "Devnet"
+            val other = if (network == Network.MAINNET) "Devnet" else "Mainnet"
+            "This payment is for $other, but GeckoTap is set to $current. Switch the network, then scan again."
+        }
         "MISSING_REFERENCE", "BAD_REFERENCE", "MULTIPLE_REFERENCES" -> "This link has no valid payment reference."
         "DUPLICATE_PARAM", "UNKNOWN_PARAM", "BAD_ENCODING" -> "This link is malformed."
         else -> "This payment link is not supported."

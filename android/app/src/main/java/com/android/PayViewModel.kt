@@ -56,7 +56,9 @@ sealed interface PayStage {
     data class Review(val data: ReviewData, val notice: String?) : PayStage
     data class Working(val message: String) : PayStage
     data class Done(val signature: String, val status: InvoiceStatus?, val receipt: JournalReceipt?, val message: String, val explorerUrl: String) : PayStage
-    data class Failed(val message: String, val canReview: Boolean) : PayStage
+    /** Payment may be on the network: the payer is told not to pay again and only read-only checks run (FR-017). */
+    data class Waiting(val view: StatusView, val signature: String, val explorerUrl: String) : PayStage
+    data class Failed(val view: StatusView) : PayStage
 }
 
 data class PayUiState(val stage: PayStage = PayStage.Input, val error: String? = null)
@@ -77,7 +79,7 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Raised inside the wallet session when the fresh build differs from what was approved. */
     private class ReReview(val fresh: ReviewData, val reason: String) : Exception(reason)
-    private class NewReview(message: String) : Exception(message)
+    private class NewReview(val kind: FailureKind, message: String) : Exception(message)
 
     private var resolved: Resolved? = null
     private var approved: ReviewData? = null
@@ -85,6 +87,9 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
     /** Priority fee the payer accepted after a wallet changed it; applies to the next review only. */
     private var walletFee: Long? = null
     private var job: Job? = null
+
+    /** Read-only lookup of an already signed payment (foreground recovery). Cancelled when the app is hidden; never signs or sends. */
+    private var watchJob: Job? = null
 
     private fun coordinator(network: Network) = PaymentCoordinator(PocRpcClient(rpcUrl(network)), SystemClock, PaymentCoordinator.DEFAULT_PRIORITY_CAP_LAMPORTS) { Log.i(TAG, it) }
     private fun rpcUrl(network: Network) = if (network == Network.MAINNET) PocHttp.MAINNET_RPC else PocHttp.DEVNET_RPC
@@ -96,6 +101,7 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
     /** Back to the link entry. Local only: nothing was signed or sent. */
     fun reset() {
         job?.cancel(); job = null
+        watchJob?.cancel(); watchJob = null
         resolved = null; approved = null; walletFee = null
         _state.value = PayUiState()
     }
@@ -125,10 +131,10 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
                         view.getString("amountAtomic").toLong() == req.amountAtomic && view.getString("reference") == req.reference &&
                         view.getString("network") == netName(network),
                 ) { "Worker returned different terms" }
-                check(view.getString("status") == "OPEN") { "invoice ${view.getString("status")}" }
+                PaymentStatus.requestClosedMessage(view.getString("status"))?.let { return@launch failToInput(it) }
                 val expiresAt = java.time.Instant.parse(view.getString("expiresAt")).toEpochMilli()
                 val r = Resolved(req, view.getString("id"), view.optString("origin", "native") == "external", expiresAt, network)
-                if (System.currentTimeMillis() >= expiresAt) return@launch failToInput("This payment request has expired.")
+                if (System.currentTimeMillis() >= expiresAt) return@launch failToInput(PaymentStatus.requestClosedMessage("EXPIRED")!!)
                 resolved = r
                 loadRequest(r, payer)
             } catch (e: CancellationException) {
@@ -144,8 +150,8 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun httpMessage(e: PocHttp.HttpException): String = when {
         e.status == 409 && e.body.contains("TERMS_MISMATCH") -> "This reference was already used with different terms. Ask the merchant for a new request."
-        e.status == 409 && e.body.contains("INVOICE_EXPIRED") -> "This payment request has expired."
-        e.status == 409 && e.body.contains("INVOICE_NOT_OPEN") -> "This payment request is no longer open."
+        e.status == 409 && e.body.contains("INVOICE_EXPIRED") -> PaymentStatus.requestClosedMessage("EXPIRED")!!
+        e.status == 409 && e.body.contains("INVOICE_NOT_OPEN") -> PaymentStatus.requestClosedMessage("PAID")!!
         e.status == 403 -> "This network is not enabled."
         e.status == 400 -> "The server did not accept this link."
         else -> "Server unavailable (HTTP ${e.status}). Try again."
@@ -213,16 +219,13 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.i(TAG, "review failed: ${e::class.simpleName}: ${e.message}")
-                _state.value = PayUiState(PayStage.Failed(reviewFailure(e), canReview = true))
+                fail(PaymentStatus.classify(e), canReview = true, network = network)
             }
         }
     }
 
-    private fun reviewFailure(e: Exception): String = when {
-        e is PocHttp.HttpException -> httpMessage(e)
-        e is SimulationUnavailableException -> "Could not independently check the payment. Nothing was signed. Try again."
-        e is PaymentVerifier.VerificationException -> "The payment transaction did not match the request, so it was blocked. Nothing was signed."
-        else -> "Could not prepare the payment. Nothing was signed. Try again."
+    private fun fail(kind: FailureKind, canReview: Boolean, network: Network, detail: String? = null) {
+        _state.value = PayUiState(PayStage.Failed(PaymentStatus.view(kind, canReview, network, detail)))
     }
 
     private fun saveInvoice(r: Resolved, payer: String) {
@@ -273,7 +276,7 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
                 val (verified, signed, att) = sessions.withSigner(payer) { signer ->
                     var extra = 0
                     while (true) {
-                        if (System.currentTimeMillis() >= r.expiresAtMs) throw NewReview("This request expired before it was signed. Nothing was signed.")
+                        if (System.currentTimeMillis() >= r.expiresAtMs) throw NewReview(FailureKind.QUOTE_EXPIRED, "This request expired before it was signed. Nothing was signed.")
                         _state.value = PayUiState(PayStage.Working("Checking the payment…"))
                         val fresh = buildVerified(r, payer, network)
                         // Zero tolerance: anything different from the review (fee, rent, recipient, amount, ceiling) goes back to the payer.
@@ -304,7 +307,7 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             else -> {
                                 journal.upsertAttempt(withSig.copy(state = AttemptState.REJECTED, updatedAtMs = System.currentTimeMillis()))
-                                throw NewReview("The signature expired before sending. Nothing was sent.")
+                                throw NewReview(FailureKind.SIGNATURE_EXPIRED, "The signature expired before sending. Nothing was sent.")
                             }
                         }
                     }
@@ -321,28 +324,25 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
                 _state.value = PayUiState(PayStage.Review(e.fresh, "${e.reason} Review the new details before paying."))
             } catch (e: NewReview) {
                 markRejected(attempt)
-                _state.value = PayUiState(PayStage.Failed(e.message ?: "Review again.", canReview = System.currentTimeMillis() < r.expiresAtMs))
+                fail(e.kind, canReview = System.currentTimeMillis() < r.expiresAtMs, network = network)
             } catch (e: PaymentVerifier.FeeChangedException) {
                 markRejected(attempt)
                 // The wallet set a network fee different from the reviewed one. Signed bytes are dropped; the payer must see the new fee.
                 walletFee = e.observedLamports
                 val total = PaymentVerifier.BASE_FEE_LAMPORTS + e.observedLamports
-                _state.value = PayUiState(PayStage.Failed("Your wallet set a different network fee (${ReviewModel.lamportsToSol(total)} SOL in total). Nothing was sent. Review again to see and accept it.", canReview = true))
+                fail(FailureKind.FEE_CHANGED, canReview = true, network = network, detail = "Your wallet set a different network fee (${ReviewModel.lamportsToSol(total)} SOL in total). Nothing was sent. Review again to see and accept it.")
             } catch (e: PaymentVerifier.VerificationException) {
                 markRejected(attempt)
-                _state.value = PayUiState(PayStage.Failed("The signed transaction did not match what you approved, so it was not sent.", canReview = true))
+                fail(FailureKind.TX_MISMATCH, canReview = true, network = network)
             } catch (e: Exception) {
                 Log.i(TAG, "approve failed: ${e::class.simpleName}: ${e.message}")
                 markRejected(attempt)
-                _state.value = PayUiState(PayStage.Failed(approveFailure(e), canReview = true))
+                // An error after the payment was sent or became ambiguous must not claim "nothing was sent".
+                val now = attempt?.let { a -> journal.attempts(payer, network).firstOrNull { it.id == a.id } }
+                if (now != null && (now.state == AttemptState.SUBMITTED || now.state == AttemptState.UNKNOWN)) waiting(now, network, FailureKind.UNKNOWN_STATUS)
+                else fail(PaymentStatus.classify(e), canReview = true, network = network)
             }
         }
-    }
-
-    private fun approveFailure(e: Exception): String = when {
-        e is SimulationUnavailableException -> "Could not independently check the payment. Nothing was signed."
-        e is com.solanamobile.seekerconnect.SeekerConnectException -> "The wallet did not sign (${e.code}). Nothing was sent."
-        else -> "The payment was not completed. Nothing was sent."
     }
 
     /** Only an attempt that never reached send may be marked rejected; a sent or unknown one is left for lookup. */
@@ -364,7 +364,7 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: BlockhashExpiredException) {
             // The blockhash cannot land any more: nothing was accepted by the network.
             journal.upsertAttempt(current.copy(state = AttemptState.FAILED, updatedAtMs = System.currentTimeMillis()))
-            return _state.update { PayUiState(PayStage.Failed("The payment expired before it reached the network. No funds were spent.", canReview = System.currentTimeMillis() < r.expiresAtMs)) }
+            return fail(FailureKind.SIGNATURE_EXPIRED, canReview = System.currentTimeMillis() < r.expiresAtMs, network = network)
         } catch (e: Exception) {
             // Outcome unknown: from here only a lookup is allowed. Never re-sign, never rebuild.
             Log.i(TAG, "send outcome unknown: ${e::class.simpleName}: ${e.message}")
@@ -375,68 +375,76 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- 4. lookup + verification --------------------------------------------------------------------------------
 
-    /** Resume after the app returns to the foreground: sent or unknown attempts continue to verification (never re-sign). */
+    /**
+     * Restore after a restart or a foreground return: every signed attempt that was sent, ambiguous or never recorded a send result
+     * continues with a read-only lookup. Nothing is rebuilt, re-signed or re-sent here (FR-017).
+     */
     fun resume(payer: String, network: Network) {
-        if (job?.isActive == true) return
+        if (job?.isActive == true || watchJob?.isActive == true) return
         val stage = _state.value.stage
-        if (stage !is PayStage.Input && stage !is PayStage.Working) return
-        val a = journal.unresolvedAttempts(payer, network).firstOrNull { it.invoiceId.isNotEmpty() && it.signature != null } ?: return
+        if (stage !is PayStage.Input && stage !is PayStage.Working && stage !is PayStage.Waiting) return
+        val a = PaymentRecovery.pending(journal.attempts(payer, network)).firstOrNull() ?: return
+        watch(a, payer, network)
+    }
+
+    /** "Check again" on the waiting screen: same read-only lookup. */
+    fun checkAgain(payer: String, network: Network) {
+        if (job?.isActive == true || watchJob?.isActive == true) return
+        val a = PaymentRecovery.pending(journal.attempts(payer, network)).firstOrNull() ?: return
+        watch(a, payer, network)
+    }
+
+    private fun watch(attempt: JournalAttempt, payer: String, network: Network) {
+        // A signed attempt without a recorded send result may be on the network: it becomes UNKNOWN, never "not sent".
+        val a = PaymentRecovery.toAmbiguous(attempt, System.currentTimeMillis()).also { if (it !== attempt) runCatching { journal.upsertAttempt(it) } }
         _state.value = PayUiState(PayStage.Working("Checking your payment…"))
-        job = viewModelScope.launch {
+        watchJob = viewModelScope.launch {
             try { track(a, a.invoiceId, payer, network) } catch (e: CancellationException) { throw e } catch (e: Exception) {
                 Log.i(TAG, "resume failed: ${e::class.simpleName}")
-                _state.value = PayUiState(PayStage.Failed("Could not check your payment yet. It will be checked again when you return.", canReview = false))
+                waiting(a, network, FailureKind.UNKNOWN_STATUS)
             }
         }
     }
 
-    fun stop() { job?.cancel(); job = null }
+    /**
+     * App hidden: stop the read-only lookup only. The approve job is left alone because opening the wallet hides this app.
+     * State stays in the journal; the next foreground resumes the lookup.
+     */
+    fun stop() { watchJob?.cancel(); watchJob = null }
+
+    private fun explorerUrl(sig: String, network: Network) = "https://explorer.solana.com/tx/$sig${if (network == Network.MAINNET) "" else "?cluster=devnet"}"
+
+    private fun waiting(a: JournalAttempt, network: Network, kind: FailureKind) {
+        val sig = a.signature ?: return
+        _state.value = PayUiState(PayStage.Waiting(PaymentStatus.view(kind, canReview = false, network = network), sig, explorerUrl(sig, network)))
+    }
+
+    private fun chainLookup(network: Network) = object : ChainLookup {
+        override suspend fun status(signature: String): SigStatus? {
+            val v = (PocHttp.rpc("getSignatureStatuses", JSONArray().put(JSONArray().put(signature)).put(JSONObject().put("searchTransactionHistory", true)), rpcUrl(network)) as JSONObject).getJSONArray("value")
+            if (v.isNull(0)) return null
+            val st = v.getJSONObject(0)
+            return SigStatus(!st.isNull("err"), if (st.isNull("confirmationStatus")) null else st.getString("confirmationStatus"))
+        }
+
+        override suspend fun blockHeight(): Long = (PocHttp.rpc("getBlockHeight", JSONArray().put(JSONObject().put("commitment", "confirmed")), rpcUrl(network)) as Number).toLong()
+    }
 
     private suspend fun track(attempt: JournalAttempt, invoiceId: String, payer: String, network: Network) {
         val sig = checkNotNull(attempt.signature)
-        val explorer = "https://explorer.solana.com/tx/$sig${if (network == Network.MAINNET) "" else "?cluster=devnet"}"
+        val explorer = explorerUrl(sig, network)
         _state.value = PayUiState(PayStage.Working("Waiting for the network…"))
-        when (val landing = awaitLanding(sig, attempt.lastValidBlockHeight, network)) {
-            Landing.FAILED_ONCHAIN -> {
-                journal.upsertAttempt(attempt.copy(state = AttemptState.FAILED, updatedAtMs = System.currentTimeMillis()))
-                return _state.update { PayUiState(PayStage.Failed("The transaction failed on the network. The merchant was not paid.", canReview = false)) }
-            }
-            Landing.EXPIRED -> {
-                journal.upsertAttempt(attempt.copy(state = AttemptState.FAILED, updatedAtMs = System.currentTimeMillis()))
-                return _state.update { PayUiState(PayStage.Failed("The payment did not reach the network before it expired. No funds were spent.", canReview = false)) }
-            }
-            Landing.UNKNOWN -> {
-                // Still pending or lookup unavailable: stay unresolved so it is checked again on the next foreground.
-                return _state.update { PayUiState(PayStage.Done(sig, null, null, "Payment sent. Still waiting for confirmation. Open the app again to check.", explorer)) }
-            }
-            Landing.LANDED -> Unit
+        val landing = PaymentRecovery.awaitLanding(chainLookup(network), SystemClock, sig, attempt.lastValidBlockHeight)
+        val next = PaymentRecovery.journalStateFor(landing, attempt.state)
+        if (next != attempt.state) journal.upsertAttempt(attempt.copy(state = next, updatedAtMs = System.currentTimeMillis()))
+        when (landing) {
+            PaymentRecovery.Landing.FAILED_ONCHAIN -> return fail(FailureKind.FAILED_ONCHAIN, canReview = false, network = network)
+            PaymentRecovery.Landing.EXPIRED -> return fail(FailureKind.SIGNATURE_EXPIRED, canReview = false, network = network)
+            // Pending or lookup unavailable: stays unresolved and is checked again on the next foreground or "Check again".
+            PaymentRecovery.Landing.UNKNOWN -> return waiting(attempt, network, FailureKind.UNKNOWN_STATUS)
+            PaymentRecovery.Landing.LANDED -> Unit
         }
         verifyLoop(attempt, invoiceId, sig, payer, network, explorer)
-    }
-
-    private enum class Landing { LANDED, FAILED_ONCHAIN, EXPIRED, UNKNOWN }
-
-    private suspend fun awaitLanding(sig: String, lastValid: Long?, network: Network): Landing {
-        repeat(LOOKUP_TRIES) {
-            try {
-                val v = (PocHttp.rpc("getSignatureStatuses", JSONArray().put(JSONArray().put(sig)).put(JSONObject().put("searchTransactionHistory", true)), rpcUrl(network)) as JSONObject).getJSONArray("value")
-                if (!v.isNull(0)) {
-                    val st = v.getJSONObject(0)
-                    if (!st.isNull("err")) return Landing.FAILED_ONCHAIN
-                    val c = st.optString("confirmationStatus")
-                    if (c == "confirmed" || c == "finalized") return Landing.LANDED
-                } else if (lastValid != null) {
-                    val h = (PocHttp.rpc("getBlockHeight", JSONArray().put(JSONObject().put("commitment", "confirmed")), rpcUrl(network)) as Number).toLong()
-                    if (h > lastValid) return Landing.EXPIRED
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.i(TAG, "lookup retry: ${e::class.simpleName}")
-            }
-            delay(1_000)
-        }
-        return Landing.UNKNOWN
     }
 
     private suspend fun verifyLoop(attempt: JournalAttempt, invoiceId: String, sig: String, payer: String, network: Network, explorer: String) {
@@ -447,8 +455,9 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val r = PocHttp.post("${PocHttp.WORKER}/v1/payments/verify", JSONObject().put("invoiceId", invoiceId).put("signature", sig))
                 if ((r.optJSONArray("rejected")?.length() ?: 0) > 0) {
+                    // On the network but not matched to the request: never offer a new payment.
                     journal.upsertAttempt(attempt.copy(state = AttemptState.FAILED, updatedAtMs = System.currentTimeMillis()))
-                    return _state.update { PayUiState(PayStage.Failed("The server could not confirm this payment for the request. Keep the receipt link and contact the merchant.", canReview = false)) }
+                    return _state.update { PayUiState(PayStage.Failed(PaymentStatus.view(FailureKind.VERIFY_REJECTED, canReview = false, network = network))) }
                 }
                 if (inv != null) {
                     val own = ReceiveModel.toJournalReceipts(r, inv).firstOrNull { it.signature == sig }
@@ -470,7 +479,8 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
             }
             delay(2_000)
         }
-        if (last == null) _state.value = PayUiState(PayStage.Done(sig, null, null, "Payment sent. Verification is still pending. Open the app again to check.", explorer))
+        // Landed on chain, server check pending: still "do not pay again". Attempt stays resolvable.
+        if (last == null) waiting(attempt, network, FailureKind.VERIFY_PENDING)
     }
 
     private fun doneMessage(r: JournalReceipt) =
@@ -479,7 +489,6 @@ class PayViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val TAG = "GeckoTapPay"
-        const val LOOKUP_TRIES = 60
         const val VERIFY_TRIES = 45
     }
 }
