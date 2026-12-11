@@ -14,6 +14,19 @@ Submission for the **Long Tail: Seeker Mobile Apps with Coingecko Data** track (
 | App identity (wallet verification) | `https://geckotap-id.bee-dev.workers.dev/.well-known/assetlinks.json` |
 | Licence | MIT |
 
+## Submission checklist
+
+| Requirement | Where |
+|---|---|
+| Live project | Installable APK (release `v1.0`) talking to the live Worker above |
+| Public GitHub repo | this repository |
+| Demo video, up to 3 min | https://youtube.com/shorts/FZ6LSlw5SVc (98 s, wallet connect and sign on mainnet) |
+| How CoinGecko is used | [How Coingecko API is used](#how-coingecko-api-is-used) |
+| How Solana is used | [How Solana Mobile is used](#how-solana-mobile-is-used) |
+| Run it from the README | [Run it (judges)](#run-it-judges) |
+| Setup and `.env.example` | [Build from source](#build-from-source), [`.env.example`](.env.example) |
+| Built during the event | [Built during the hackathon](#built-during-the-hackathon) |
+
 ## Screenshots
 
 | Merchant invoice QR | Pay options (CoinGecko data) | Pay screen | Wallet |
@@ -37,7 +50,7 @@ Would someone use it next week? A seller who takes USDC and a buyer who does not
 ## How Coingecko API is used
 
 CoinGecko data is in the payment decision, not a side panel. The Worker calls the onchain endpoint
-`GET /onchain/simple/networks/solana/token_price/{addresses}` (Analyst plan, `pro-api.coingecko.com`, header `x-cg-pro-api-key`) for USDC, SOL, USDT, JUP and BONK ([`worker/src/market.ts`](worker/src/market.ts)).
+`GET /onchain/simple/networks/solana/token_price/{addresses}` (Pro API, `pro-api.coingecko.com`, header `x-cg-pro-api-key`) for USDC, SOL, USDT, JUP and BONK ([`worker/src/market.ts`](worker/src/market.ts)).
 
 Fields used per token: price (USD), market cap, 24h volume, 24h price change, pool reserve (USD), last trade time. They drive [`worker/src/options.ts`](worker/src/options.ts):
 
@@ -66,7 +79,7 @@ Boundary, stated plainly: CoinGecko prices are estimates. The amount actually de
 1. Download `geckotap-v1.0.apk` from the [release](https://github.com/mukashivn/geckotap/releases/tag/v1.0) and install it (allow unknown sources). Android 8.0 (API 26) or newer.
 2. Open GeckoTap, finish onboarding, choose **Connect wallet**, approve in your wallet (Phantom, or a Seeker wallet).
 3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet invoices are capped at 1 USDC. For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
-4. To pay without a second phone: **Receive** creates an invoice with a QR. Use **Share link** to put the `solana:` payment link somewhere you can copy it, then **Scan > Paste payment link** on the same phone. With two phones, scan the QR with the camera. A `solana:` link opened from another app also opens GeckoTap.
+4. To pay without a second phone: **Receive** creates an invoice with a QR. Tap **Use a different address** and enter a second wallet address you own (for example another Phantom account), because paying an invoice from the same wallet it pays into is a self-transfer and not a valid test (the merchant balance does not change, so the Worker cannot verify it as paid). Use **Share link** to put the `solana:` payment link somewhere you can copy it, then **Scan > Paste payment link** on the same phone. With two phones, scan the QR with the camera. A `solana:` link opened from another app also opens GeckoTap.
 5. Pick a payment option, check the review, approve in the wallet.
 
 The Worker caps mainnet invoices at **1 USDC**, so a test costs cents.
