@@ -58,13 +58,14 @@ Boundary, stated plainly: CoinGecko prices are estimates. The amount actually de
 - **On-chain data** for verification: signatures by reference, transaction contents, token balance deltas, finality.
 - **Jupiter** ExactOut swap composed into the same v0 transaction (address lookup tables), simulated by the Worker and again by the phone.
 - **Wallet identity:** the app declares `https://geckotap-id.bee-dev.workers.dev` as its identity. Its `assetlinks.json` lists the release signing certificate, so the wallet shows the GeckoTap name and domain without warning.
-- Tested end to end on Solana mainnet with Phantom on Android through Seeker Connect: direct USDC and USDT swap payments, finalized. It has not been tested on a physical Seeker device or with the Fake Wallet.
+- Tested end to end on Solana mainnet with Phantom on Android through Seeker Connect: direct USDC and USDT swap payments, finalized. It has not been tested on a physical Seeker device.
+- **Fake Wallet (Solana Mobile reference wallet, v2.2.1):** connect works (Devnet account shown in the app and balances read). Paying does not work: Fake Wallet times out its source verification on `reauthorize`, so the next `authorize` returns a new random account and GeckoTap, which fails closed when the signer differs from the account the customer reviewed, cancels the payment ("Nothing was sent"). Use Phantom or another wallet that keeps its account across sessions to pay.
 
 ## Run it (judges)
 
 1. Download `geckotap-v1.0.apk` from the [release](https://github.com/mukashivn/geckotap/releases/tag/v1.0) and install it (allow unknown sources). Android 8.0 (API 26) or newer.
 2. Open GeckoTap, finish onboarding, choose **Connect wallet**, approve in your wallet (Phantom, or a Seeker wallet).
-3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Switch to Devnet in Settings for free test tokens.
+3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet invoices are capped at 1 USDC. For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
 4. To pay without a second phone: **Receive** creates an invoice with a QR. Use **Share link** to put the `solana:` payment link somewhere you can copy it, then **Scan > Paste payment link** on the same phone. With two phones, scan the QR with the camera. A `solana:` link opened from another app also opens GeckoTap.
 5. Pick a payment option, check the review, approve in the wallet.
 
@@ -122,7 +123,7 @@ API contract: [`specs/001-geckotap-mvp-app/contracts/api.md`](specs/001-geckotap
 
 ## Built during the hackathon
 
-The whole project was built during the hackathon window: first commit 7 Dec 2026, no earlier code. It did not start from a Solana Mobile template. The app uses the official Seeker Connect library directly (see above).
+The whole project was built during the hackathon window: first commit 7 Dec 2026, no earlier code. The Android app was scaffolded on 8 Dec 2026 with the official CLI (`npx solana-mobile@0.6.0 create`, template `kotlin-compose-minimal`, Seeker Connect 0.2.0). Everything after the scaffold (payment flows, invoice and verification logic, swap composition, Worker, UI) is original work.
 
 ## Status and limits
 
