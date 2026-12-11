@@ -1,6 +1,11 @@
-# Local only. Copy to .dev.vars and fill in your Analyst API key there.
-COINGECKO_API_KEY=
+# Local only. Copy to .dev.vars and fill in. See ../.env.example for every variable.
+COINGECKO_API_KEY=your-coingecko-api-key
+COINGECKO_PLAN=pro
 
 # Dedicated RPC (public Solana RPC blocks Worker traffic with 403). Keep out of Git/chat.
-# SOLANA_DEVNET_RPC_URL=https://devnet.helius-rpc.com/?api-key=<key>
-# SOLANA_MAINNET_RPC_URL=https://mainnet.helius-rpc.com/?api-key=<key>
+SOLANA_DEVNET_RPC_URL=https://your-devnet-rpc-provider/your-key
+SOLANA_MAINNET_RPC_URL=https://your-mainnet-rpc-provider/your-key
+
+# Local Mainnet + swap testing only (production sets these in wrangler.jsonc).
+# ALLOWED_NETWORKS=devnet,mainnet
+# SWAP_ENABLED=1
