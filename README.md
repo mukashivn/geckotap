@@ -9,7 +9,7 @@ Submission for the **Long Tail: Seeker Mobile Apps with Coingecko Data** track (
 | | |
 |---|---|
 | Installable APK | [GitHub release `v1.0`](https://github.com/mukashivn/geckotap/releases/tag/v1.0) (`geckotap-v1.0.apk`, signed, SHA-256 in the release notes) |
-| Demo video (under 3 min) | DEMO_VIDEO_URL |
+| Demo video (98 s) | https://youtube.com/shorts/FZ6LSlw5SVc |
 | Live backend | `https://geckotap-worker.bee-dev.workers.dev` (Cloudflare Worker, Solana mainnet + devnet) |
 | App identity (wallet verification) | `https://geckotap-id.bee-dev.workers.dev/.well-known/assetlinks.json` |
 | Licence | MIT |
