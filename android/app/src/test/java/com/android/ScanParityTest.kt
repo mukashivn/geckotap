@@ -79,4 +79,14 @@ class ScanParityTest {
         for (r in 0 until h) System.arraycopy(y, r * w, padded, r * stride, w)
         assertEquals(good, QrDecoder.decode(padded, w, h, rowStride = stride))
     }
+
+    @Test
+    fun linkErrorsMapToExpectedSheets() {
+        assertEquals(PayLink.ErrorSheetKind.WRONG_NETWORK, PayLink.classifyError("WRONG_NETWORK", "x").kind)
+        assertEquals(PayLink.ErrorSheetKind.EXPIRED, PayLink.classifyError("INVOICE_EXPIRED", "x").kind)
+        assertEquals(PayLink.ErrorSheetKind.NO_LONGER_OPEN, PayLink.classifyError("INVOICE_NOT_OPEN", "x").kind)
+        assertEquals(PayLink.ErrorSheetKind.OFFLINE, PayLink.classifyError("OFFLINE", "x").kind)
+        assertEquals(PayLink.ErrorSheetKind.TERMS_MISMATCH, PayLink.classifyError("TERMS_MISMATCH", "x").kind)
+        assertEquals(PayLink.ErrorSheetKind.UNSUPPORTED_QR, PayLink.classifyError("NOT_SOLANA_URL", "x").kind)
+    }
 }

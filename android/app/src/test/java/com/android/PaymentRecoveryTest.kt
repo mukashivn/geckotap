@@ -219,6 +219,26 @@ class PaymentRecoveryTest {
     }
 
     @Test
+    fun notSeenWhileValidRebroadcastsSameBytesThenExpiryIsRecordable() = runBlocking {
+        // 2026-12-11 mainnet: tx sent once, dropped by the RPC, never seen; the app crashed recording SUBMITTED -> FAILED.
+        var h = 140L
+        val l = lookup({ null }, height = { h++ })
+        var resent = 0
+        val landing = PaymentRecovery.awaitLanding(l, FakeClock(), "sig-1", 145L, rebroadcast = { resent++ })
+        assertEquals(PaymentRecovery.Landing.EXPIRED, landing)
+        assertEquals("rebroadcast only while the blockhash is valid", 6, resent)
+        // Expired after a send is final and must be recordable.
+        assertTrue(AttemptState.SUBMITTED.canBeReplacedBy(AttemptState.FAILED))
+        assertTrue(AttemptState.UNKNOWN.canBeReplacedBy(AttemptState.FAILED))
+        assertFalse(AttemptState.VERIFIED.canBeReplacedBy(AttemptState.FAILED))
+        assertFalse(AttemptState.SUBMITTED.canBeReplacedBy(AttemptState.SIGNING))
+        // Landed on the first look: no rebroadcast.
+        var none = 0
+        assertEquals(PaymentRecovery.Landing.LANDED, PaymentRecovery.awaitLanding(lookup({ SigStatus(false, "confirmed") }), FakeClock(), "sig-1", 145L, rebroadcast = { none++ }))
+        assertEquals(0, none)
+    }
+
+    @Test
     fun notFoundWhileBlockhashStillValidKeepsWaiting() = runBlocking {
         val l = lookup({ null }, height = { 120L })
         val clock = FakeClock()
@@ -331,6 +351,10 @@ class PaymentRecoveryTest {
         assertEquals(FailureKind.TX_MISMATCH, PaymentStatus.classify(PaymentVerifier.VerificationException("X")))
         assertEquals(FailureKind.GENERIC, PaymentStatus.classify(IllegalStateException("odd")))
         assertEquals(FailureKind.WALLET_UNAVAILABLE, PaymentStatus.classify(com.solanamobile.seekerconnect.SeekerConnectException(com.solanamobile.seekerconnect.SeekerConnectException.Code.NO_WALLET_FOUND, "none", null)))
+        assertEquals(FailureKind.WALLET_CLOSED, PaymentStatus.classify(com.solanamobile.seekerconnect.SeekerConnectException(com.solanamobile.seekerconnect.SeekerConnectException.Code.SESSION_CLOSED, "ended", null)))
+        assertEquals(FailureKind.WALLET_CLOSED, PaymentStatus.classify(com.solanamobile.seekerconnect.SeekerConnectException(com.solanamobile.seekerconnect.SeekerConnectException.Code.ASSOCIATION_FAILED, "no association", null)))
+        assertEquals(FailureKind.WALLET_NO_RESPONSE, PaymentStatus.classify(WalletTimeoutException()))
+        assertEquals(FailureKind.OFFLINE, PaymentStatus.classify(java.net.ConnectException("Connection refused")))
     }
 
     @Test

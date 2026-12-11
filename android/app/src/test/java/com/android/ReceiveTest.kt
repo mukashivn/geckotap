@@ -132,6 +132,18 @@ class ReceiveTest {
         assertEquals(Commitment.CONFIRMED, r.commitment)
         assertEquals(77L, r.slot)
         assertEquals(null, r.payer)
+
+        val enriched = JSONObject()
+            .put("invoiceId", "inv-1").put("status", "FINALIZED").put("paid", true)
+            .put("receipts", org.json.JSONArray().put(JSONObject()
+                .put("signature", "sig2").put("slot", 88).put("amountAtomic", "10001").put("commitment", "finalized")
+                .put("duplicate", false).put("late", false).put("verifiedAt", "2026-12-10T00:02:00.000Z")
+                .put("payer", alternate).put("debitAtomic", "10001").put("debitMint", "USDC").put("chainFeeLamports", 5000)))
+        val r2 = ReceiveModel.toJournalReceipts(enriched, inv).single()
+        assertEquals(alternate, r2.payer)
+        assertEquals(10_001L, r2.debitAtomic)
+        assertEquals("USDC", r2.debitMint)
+        assertEquals(5000L, r2.chainFeeLamports)
     }
 
     @Test fun unknownStatusIsNotInvented() {
@@ -151,6 +163,20 @@ class ReceiveTest {
         assertTrue(ReceiveModel.shouldPoll(InvoiceStatus.PENDING, exp, exp + 10 * g)) // seen on chain: follow through
         assertTrue(ReceiveModel.shouldPoll(InvoiceStatus.CONFIRMED, exp, exp + 10 * g)) // until FINALIZED
         assertFalse(ReceiveModel.shouldPoll(InvoiceStatus.FINALIZED, exp, 0))
+    }
+
+    @Test fun needsEnrichmentOnlyWhenFinalizedWithSignatureAndMissingFee() {
+        val base = JournalReceipt(
+            network = Network.DEVNET, signature = "sig1", invoiceId = "inv-1", wallet = connected,
+            slot = 10L, merchantCreditAtomic = 10_000L, commitment = Commitment.FINALIZED,
+            payer = null, debitAtomic = null, debitMint = null, chainFeeLamports = null,
+            duplicate = false, late = false, verifiedAtMs = 1_000L,
+        )
+        assertTrue(ReceiveModel.needsEnrichment(base))
+        assertFalse(ReceiveModel.needsEnrichment(null))
+        assertFalse(ReceiveModel.needsEnrichment(base.copy(commitment = Commitment.CONFIRMED)))
+        assertFalse(ReceiveModel.needsEnrichment(base.copy(signature = "")))
+        assertFalse(ReceiveModel.needsEnrichment(base.copy(chainFeeLamports = 5_000L)))
     }
 
     // --- existing invoices vs preferences --------------------------------------------------------------------------

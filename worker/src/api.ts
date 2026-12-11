@@ -12,7 +12,17 @@ import { verifyPaymentTx, type VerifyCode } from './verify.ts';
 import type { MarketService } from './market.ts';
 import { paymentOptions } from './options.ts';
 
-export interface Rpc { call<T = any>(network: Network, method: string, params: unknown[]): Promise<T>; }
+export interface Rpc {
+  call<T = any>(network: Network, method: string, params: unknown[]): Promise<T>;
+  /** Phone RPC proxy: forwards one JSON-RPC request and returns the upstream body text unchanged (errors included). */
+  raw?(network: Network, body: string): Promise<string>;
+}
+
+/** Read/simulate/send methods the phone needs. Anything else is refused so the provider key cannot be used as an open relay. */
+export const PROXY_RPC_METHODS = new Set([
+  'getBalance', 'getTokenAccountBalance', 'getMultipleAccounts', 'simulateTransaction', 'sendTransaction',
+  'getSignatureStatuses', 'getBlockHeight', 'getLatestBlockhash',
+]);
 
 export interface Deps {
   store: Store;
@@ -33,7 +43,8 @@ export interface Deps {
   market?: MarketService;
   /** T005: per-isolate request throttle (absent = unlimited, e.g. unit tests). */
   rateLimiter?: RateLimiter;
-  /** T005: override any LIMITS entry (tests). */
+  /** Separate, larger throttle for /v1/rpc/* (status polling would starve the API bucket). */
+  rpcRateLimiter?: RateLimiter;
   limits?: Partial<Limits>;
 }
 
@@ -225,6 +236,7 @@ export function invoiceView(inv: Invoice, d: Deps) {
     amountAtomic: inv.amountAtomic.toString(), amount: formatAmount(inv.amountAtomic, usdc.decimals),
     label: inv.label, memo: inv.memo, origin: inv.origin ?? 'native',
     createdAt: new Date(inv.createdAt).toISOString(), expiresAt: new Date(inv.expiresAt).toISOString(), status,
+    payerDeclinedAt: status === 'OPEN' && inv.payerDeclinedAt ? new Date(inv.payerDeclinedAt).toISOString() : null,
     qr: encodeTransferRequest(
       { recipient: inv.recipient, mint: inv.mint, amountAtomic: inv.amountAtomic, reference: inv.reference, label: inv.label, message: null, memo: inv.memo },
       inv.network,
@@ -346,7 +358,9 @@ export async function buildPayment(body: any, d: Deps) {
   if (payer === inv.reference) throw new ApiError(400, 'BAD_FIELD', 'payer');
   // T002: production clients never request test/diagnostic variants; the field is refused outright.
   if (body.diag !== undefined) throw new ApiError(400, 'BAD_FIELD', 'diag');
-  if (inputMint !== inv.mint) return buildSwapPayment(inv, payer, inputMint, d);
+  // Payer is back: drop an earlier cancel hint so the merchant sees "waiting" again.
+  if (inv.payerDeclinedAt) await d.store.setPayerDeclined(inv.id, null);
+  if (inputMint !== inv.mint) return buildSwapPayment(inv, payer, inputMint, d, pinDexes(body.routeDexes));
 
   const usdc = USDC_MINTS[inv.network];
   const payerAta = await ata(address(payer), address(inv.mint));
@@ -364,16 +378,16 @@ export async function buildPayment(body: any, d: Deps) {
     reference: inv.reference, memo: inv.memo, createMerchantAta: merchantInfo.value === null,
     blockhash: bh.value.blockhash, lastValidBlockHeight: BigInt(bh.value.lastValidBlockHeight),
   };
-  const simulateDirect = async (b64: string) => (await d.rpc.call(inv.network, 'simulateTransaction', [b64, {
+  const simulateDirect = async (b64: string) => simRetryingBlockhashLag(d, () => d.rpc.call(inv.network, 'simulateTransaction', [b64, {
     encoding: 'base64', sigVerify: false, replaceRecentBlockhash: false, commitment: 'confirmed',
-  }])).value;
+  }]));
   const failSim = (s: any): never => { throw new ApiError(422, 'SIMULATION_FAILED', { err: s.err, logs: (s.logs ?? []).slice(-6) }); };
 
   // Own ComputeBudget so wallets keep our fee instead of adding theirs: size the limit from a simulation, price from recent network fees.
   // Fail closed: never hand out a tx that does not simulate cleanly.
   let sim = await simulateDirect((await buildDirectUsdcTx({ ...base, computeUnitLimit: DIRECT_SIM_CU_LIMIT, computeUnitPriceMicroLamports: 0n })).transactionBase64);
   if (sim.err !== null) failSim(sim);
-  const computeUnitLimit = Math.ceil((sim.unitsConsumed ?? 200_000) * 1.15) + 5000;
+  const computeUnitLimit = Math.ceil((sim.unitsConsumed ?? 200_000) * 1.15) + 5000 + WALLET_ASSERT_CU_HEADROOM;
   const price = await directUnitPrice(inv.network, [payerAta, merchantAta], computeUnitLimit, d);
   const built = await buildDirectUsdcTx({ ...base, computeUnitLimit, computeUnitPriceMicroLamports: price });
   sim = await simulateDirect(built.transactionBase64);
@@ -406,6 +420,12 @@ export async function buildPayment(body: any, d: Deps) {
 
 // --- Direct path priority fee -------------------------------------------------------------------------------------
 const DIRECT_SIM_CU_LIMIT = 400_000;
+/**
+ * Room for the wallet's trailing Lighthouse asserts (Constitution v1.0.1). Phantom (Mainnet, 2026-12-11) appended 2 asserts and,
+ * because our tight limit had no room for them, raised the limit 5552 -> 11080: the signed fee no longer matched the review and
+ * FR-013 forced a second review. Reserving the room up front lets the wallet keep our ComputeBudget, so the first review holds.
+ */
+export const WALLET_ASSERT_CU_HEADROOM = 20_000;
 const DIRECT_PRICE_FLOOR_MICROLAMPORTS = 20_000n;      // same floor as the swap path
 const DIRECT_FEE_CEILING_LAMPORTS = 5_000n;            // priority fee never exceeds the base fee; Android caps at 10_000
 
@@ -427,7 +447,42 @@ async function directUnitPrice(network: Network, accounts: string[], limit: numb
 // --- Stage C: pay with another token, merchant still receives exactly A USDC -----------
 // Jupiter V1 ExactOut (ADR-009) -> compose -> simulate (wide CU) -> rebuild with tight CU -> simulate again.
 // Every step fails closed; nothing is returned unless the final tx simulated with merchant delta == A.
-async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, d: Deps) {
+/**
+ * Optional `routeDexes` on a swap build: the DEX labels of the route the payer just reviewed. The fresh build right before
+ * signing asks Jupiter for the same DEXes so the route (and its fee) does not flip between reviews. Labels only narrow the
+ * search; the phone still verifies the route fingerprint, max input and fee, and re-reviews on any change.
+ */
+export function pinDexes(v: unknown): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.length === 0 || v.length > 5) throw new ApiError(400, 'BAD_FIELD', 'routeDexes');
+  for (const s of v) if (typeof s !== 'string' || !/^[A-Za-z0-9 .+()_-]{1,40}$/.test(s)) throw new ApiError(400, 'BAD_FIELD', 'routeDexes');
+  return [...new Set(v as string[])];
+}
+
+/** Swap CU limits are rounded up to this step so small route differences do not change the reviewed fee. */
+/**
+ * Simulation with the exact blockhash we hand out. A just-fetched blockhash may not have reached the simulating RPC node yet
+ * (load-balanced RPC lag): `BlockhashNotFound` is retried a few times, never replaced, so what is simulated is what is signed.
+ * Any other error, or lag that persists, is returned for the caller to fail closed.
+ */
+export const SIM_BLOCKHASH_LAG_RETRIES = 3;
+async function simRetryingBlockhashLag(d: Deps, run: () => Promise<any>): Promise<any> {
+  let sim = (await run()).value;
+  for (let i = 0; i < SIM_BLOCKHASH_LAG_RETRIES && sim?.err === 'BlockhashNotFound'; i++) {
+    console.log(`sim_retry BlockhashNotFound attempt=${i + 1}`);
+    await (d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(400 * (i + 1));
+    sim = (await run()).value;
+  }
+  return sim;
+}
+
+export const SWAP_CU_STEP = 100_000;
+export function swapCuLimit(unitsConsumed: number): number {
+  const need = Math.ceil(unitsConsumed * 1.15) + 5000 + WALLET_ASSERT_CU_HEADROOM;
+  return Math.min(1_400_000, Math.ceil(need / SWAP_CU_STEP) * SWAP_CU_STEP);
+}
+
+async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, d: Deps, dexes?: string[]) {
   if (!d.jupiter) throw new ApiError(422, 'SWAP_DISABLED');
   if (inv.network !== 'mainnet') throw new ApiError(422, 'SWAP_MAINNET_ONLY', 'Jupiter routes exist on mainnet only');
   const input = SWAP_INPUTS[inputMint];
@@ -436,7 +491,19 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
   const slippageBps = 50;
   const cuPrice = d.computeUnitPriceMicroLamports ?? 20_000n;
 
-  const quote = await d.jupiter.quote({ inputMint, outputMint: inv.mint, amount: inv.amountAtomic.toString(), swapMode: 'ExactOut', slippageBps: String(slippageBps), maxAccounts: '40' });
+  const quoteArgs = { inputMint, outputMint: inv.mint, amount: inv.amountAtomic.toString(), swapMode: 'ExactOut', slippageBps: String(slippageBps), maxAccounts: '40' };
+  let quote;
+  if (dexes) {
+    try {
+      quote = await d.jupiter.quote({ ...quoteArgs, dexes: dexes.join(',') });
+      console.log(`swap_quote pinned dexes=${dexes.join('|')} ok`);
+    } catch (e) {
+      console.log(`swap_quote pinned dexes=${dexes.join('|')} failed (${(e as Error)?.message?.slice(0, 80)}); unpinned`);
+      await (d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(2100);
+    }
+  }
+  quote ??= await d.jupiter.quote(quoteArgs);
+  console.log(`swap_quote in=${quote.inAmount} threshold=${quote.otherAmountThreshold} route=${(quote.routePlan ?? []).map((r: any) => r.swapInfo?.label).join('>')} hops=${(quote.routePlan ?? []).length}`);
   await (d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(2100); // keyless Jupiter: 0.5 RPS
   const jup = await d.jupiter.swapInstructions({ quoteResponse: quote, userPublicKey: payer, wrapAndUnwrapSol: true, dynamicComputeUnitLimit: false, useSharedAccounts: true });
 
@@ -472,10 +539,10 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
     memo: inv.memo, createMerchantAta, blockhash: bh.value.blockhash, lastValidBlockHeight: BigInt(bh.value.lastValidBlockHeight),
     quote, jup, lookupTables, computeUnitPriceMicroLamports: cuPrice,
   };
-  const simulate = async (b64: string) => (await d.rpc.call(inv.network, 'simulateTransaction', [b64, {
+  const simulate = async (b64: string) => simRetryingBlockhashLag(d, () => d.rpc.call(inv.network, 'simulateTransaction', [b64, {
     encoding: 'base64', sigVerify: false, replaceRecentBlockhash: false, commitment: 'confirmed',
     accounts: { encoding: 'jsonParsed', addresses: [merchantAta] },
-  }])).value;
+  }]));
   const preMerchant = createMerchantAta ? 0n : BigInt((await d.rpc.call(inv.network, 'getTokenAccountBalance', [merchantAta, { commitment: 'confirmed' }])).value.amount);
 
   let built;
@@ -484,7 +551,8 @@ async function buildSwapPayment(inv: Invoice, payer: string, inputMint: string, 
     built = await buildSwapUsdcTx({ ...base, computeUnitLimit: 1_400_000 });
     sim = await simulate(built.transactionBase64);
     if (sim.err !== null || !sim.unitsConsumed) throw new ApiError(422, 'SIMULATION_FAILED', { err: sim.err, logs: (sim.logs ?? []).slice(-6) });
-    const limit = Math.ceil(sim.unitsConsumed * 1.15) + 5000;
+    const limit = swapCuLimit(sim.unitsConsumed);
+    console.log(`swap_cu units=${sim.unitsConsumed} limit=${limit} alts=${alts.length}`);
     built = await buildSwapUsdcTx({ ...base, computeUnitLimit: limit });
     sim = await simulate(built.transactionBase64);
     if (sim.err !== null) throw new ApiError(422, 'SIMULATION_FAILED', { err: sim.err, logs: (sim.logs ?? []).slice(-6) });
@@ -529,9 +597,11 @@ export async function route(req: Request, d: Deps): Promise<Response> {
   const url = new URL(req.url);
   const p = url.pathname;
   try {
-    if (d.rateLimiter && p !== '/health') {
+    const isRpc = p.startsWith('/v1/rpc/');
+    const limiter = isRpc ? d.rpcRateLimiter : d.rateLimiter;
+    if (limiter && p !== '/health') {
       const key = (req.headers.get('cf-connecting-ip') ?? '').slice(0, 64) || 'unknown';
-      const rl = d.rateLimiter.hit(key, d.now());
+      const rl = limiter.hit(key, d.now());
       if (!rl.ok) return Response.json({ code: 'RATE_LIMITED', detail: null }, { status: 429, headers: { 'retry-after': String(rl.retryAfterSec) } });
     }
     if (req.method === 'GET' && p === '/health') return Response.json({ status: 'ok' });
@@ -543,12 +613,17 @@ export async function route(req: Request, d: Deps): Promise<Response> {
     if (req.method === 'GET' && p.startsWith('/v1/invoices/')) return Response.json(await getInvoice(p.slice('/v1/invoices/'.length), d));
     if (req.method === 'POST' && p === '/v1/payments/build') return Response.json(await buildPayment(await json(req, d), d));
     if (req.method === 'POST' && p === '/v1/payments/verify') return Response.json(await verifyPayment(await json(req, d), d));
+    if (req.method === 'POST' && p === '/v1/payments/decline') return Response.json(await declinePayment(await json(req, d), d));
     if (req.method === 'GET' && p === '/v1/market') return Response.json(await getMarket(url, d));
     if (req.method === 'POST' && p === '/v1/options') return Response.json(await getOptions(await json(req, d), d));
+    if (req.method === 'POST' && isRpc) return await proxyRpc(p.slice('/v1/rpc/'.length), await json(req, d), d);
     return Response.json({ code: 'NOT_FOUND' }, { status: 404 });
   } catch (e) {
     if (e instanceof ApiError) return Response.json({ code: e.code, detail: e.detail ?? null }, { status: e.status });
-    console.error('internal', e instanceof Error ? e.name : 'unknown'); // message can embed URLs/keys/addresses: never log it
+    const errName = e instanceof Error ? e.name : 'unknown';
+    const errCode = typeof (e as { code?: unknown })?.code === 'string' ? (e as { code: string }).code : '';
+    const errFrame = e instanceof Error ? (e.stack?.split('\n')[1]?.trim().replace(/https?:\/\/\S+/g, '<url>') ?? '') : '';
+    console.error('internal', errName, errCode, errFrame); // message can embed URLs/keys/addresses: never log it
     return Response.json({ code: 'INTERNAL' }, { status: 500 });
   }
 }
@@ -606,9 +681,56 @@ async function json(req: Request, d: Deps): Promise<unknown> {
   try { return JSON.parse(new TextDecoder().decode(buf)); } catch { throw new ApiError(400, 'BAD_JSON'); }
 }
 
+/** POST /v1/rpc/:network with a plain JSON-RPC body. Logs network + method + outcome only (never params, URL or body). */
+async function proxyRpc(net: string, body: any, d: Deps): Promise<Response> {
+  if (net !== 'devnet' && net !== 'mainnet') throw new ApiError(404, 'NOT_FOUND');
+  if (!d.allowedNetworks.includes(net)) throw new ApiError(403, 'NETWORK_NOT_ALLOWED', net);
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new ApiError(400, 'BAD_JSON');
+  if (typeof body.method !== 'string' || !PROXY_RPC_METHODS.has(body.method)) throw new ApiError(400, 'RPC_METHOD_NOT_ALLOWED', typeof body.method === 'string' ? body.method.slice(0, 40) : null);
+  if (!Array.isArray(body.params)) throw new ApiError(400, 'BAD_FIELD', 'params');
+  if (!d.rpc.raw) throw new ApiError(503, 'RPC_NOT_CONFIGURED', net);
+  const started = d.now();
+  const text = await d.rpc.raw(net, JSON.stringify({ jsonrpc: '2.0', id: 1, method: body.method, params: body.params }));
+  let rpcError: unknown = null;
+  try { rpcError = JSON.parse(text)?.error?.code ?? null; } catch { throw new ApiError(502, 'RPC_BAD_RESPONSE', { method: body.method }); }
+  console.log('rpc_proxy', net, body.method, rpcError === null ? 'ok' : 'rpc_error ' + String(rpcError), (d.now() - started) + 'ms');
+  return new Response(text, { status: 200, headers: { 'content-type': 'application/json' } });
+}
+
+/**
+ * POST /v1/payments/decline {invoiceId}: the payer stopped before sending. UI hint for the merchant only: status stays OPEN,
+ * the reference keeps being verified and a payment that still lands is credited. Unauthenticated like verify (anyone holding
+ * the invoice id can set it); worst case the merchant sees "payer cancelled" and taps "Show QR again".
+ */
+async function declinePayment(body: any, d: Deps) {
+  if (typeof body !== 'object' || body === null || typeof body.invoiceId !== 'string' || !/^[0-9a-f]{32}$/.test(body.invoiceId)) throw new ApiError(400, 'BAD_FIELD', 'invoiceId');
+  const inv = await d.store.getInvoice(body.invoiceId);
+  if (!inv) throw new ApiError(404, 'NOT_FOUND');
+  const recorded = inv.status === 'OPEN' && d.now() < inv.expiresAt && await d.store.setPayerDeclined(inv.id, d.now());
+  console.log('payer_declined', inv.network, recorded ? 'recorded' : 'ignored ' + inv.status);
+  return { invoiceId: inv.id, recorded };
+}
+
 export function httpRpc(urls: Record<Network, string>, o: UpstreamOpts = {}): Rpc {
   const f = o.fetchImpl ?? fetch;
   return {
+    async raw(network, body) {
+      if (!urls[network]) throw new ApiError(503, 'RPC_NOT_CONFIGURED', network);
+      const method = (() => { try { return String(JSON.parse(body).method); } catch { return '?'; } })();
+      return withRetry({
+        timeoutMs: o.timeoutMs ?? LIMITS.rpcTimeoutMs, retryDelaysMs: o.retryDelaysMs ?? LIMITS.rpcRetryDelaysMs, sleep: o.sleep ?? defaultSleep,
+        timeoutErr: () => new ApiError(504, 'RPC_TIMEOUT', { method }), unreachableErr: () => new ApiError(502, 'RPC_UNREACHABLE', { method }),
+        log: (ev) => console.error('rpc_proxy_' + ev, network, method),
+      }, async (signal) => {
+        const r = await f(urls[network], { method: 'POST', headers: { 'content-type': 'application/json' }, signal, body });
+        if (!r.ok) {
+          console.error('rpc_proxy_http', network, method, r.status);
+          const err = new ApiError(502, 'RPC_HTTP', { method, status: r.status });
+          throw r.status === 429 || r.status >= 500 ? new Transient(err) : err;
+        }
+        return await r.text();
+      });
+    },
     async call(network, method, params) {
       if (!urls[network]) throw new ApiError(503, 'RPC_NOT_CONFIGURED', network);
       // Logs carry only network + method name + status: never the URL (embeds API keys), params (addresses) or upstream body.
@@ -650,6 +772,10 @@ function receiptView(r: Receipt) {
   return {
     signature: r.signature, slot: r.slot, amountAtomic: r.amountAtomic.toString(), commitment: r.commitment,
     duplicate: r.duplicate, late: r.late, timingUnknown: r.timingUnknown, verifiedAt: new Date(r.verifiedAt).toISOString(),
+    payer: r.payer ?? null,
+    debitAtomic: r.debitAtomic != null ? r.debitAtomic.toString() : null,
+    debitMint: r.debitMint ?? null,
+    chainFeeLamports: r.chainFeeLamports ?? null,
   };
 }
 
@@ -690,6 +816,7 @@ export async function verifyPayment(body: any, d: Deps) {
     const out = await d.store.recordReceipt({
       network: inv.network, signature: sig, invoiceId: inv.id, slot: v.slot, amountAtomic: v.amountAtomic,
       recipient: inv.recipient, commitment, late, timingUnknown, verifiedAt: d.now(),
+      payer: v.payer, debitAtomic: v.debitAtomic, debitMint: v.debitMint, chainFeeLamports: v.feeLamports,
     });
     if (out.kind === 'signature_used_elsewhere') rejected.push({ signature: sig, code: 'SIGNATURE_USED_BY_OTHER_INVOICE' });
     else if (out.kind === 'existing' && commitment === 'finalized' && out.receipt.commitment !== 'finalized') {
@@ -709,6 +836,7 @@ export async function verifyPayment(body: any, d: Deps) {
   return {
     invoiceId: inv.id,
     status: view.status,
+    payerDeclinedAt: view.payerDeclinedAt,
     paid: credit !== undefined,
     receipts: receipts.map(receiptView),
     duplicates: receipts.filter((r) => r.duplicate).length,

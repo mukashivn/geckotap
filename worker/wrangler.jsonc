@@ -2,18 +2,18 @@
   "name": "geckotap-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  // Secrets (wrangler secret put): SOLANA_MAINNET_RPC_URL, SOLANA_DEVNET_RPC_URL, COINGECKO_API_KEY.
+  // Local dev reads them from .dev.vars (git-ignored).
   "vars": {
-    "SOLANA_MAINNET_RPC_URL": "https://api.mainnet-beta.solana.com",
-    "SOLANA_DEVNET_RPC_URL": "https://api.devnet.solana.com",
-    "ALLOWED_NETWORKS": "devnet",
+    "ALLOWED_NETWORKS": "devnet,mainnet",
+    "SWAP_ENABLED": "1",
     "MAX_AMOUNT_ATOMIC": "100000000"
   },
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "geckotap-poc",
-      // Placeholder until an approved deploy (O4). Local dev uses .wrangler/state.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_name": "geckotap",
+      "database_id": "8c3ee830-616c-486c-b150-f06ae07dce74",
       "migrations_dir": "migrations"
     }
   ]

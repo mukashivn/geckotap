@@ -11,9 +11,9 @@ import com.solanamobile.seekerconnect.DappIdentity
 import com.solanamobile.seekerconnect.SeekerConnect
 import com.solanamobile.seekerconnect.SeekerConnectConfig
 import com.solanamobile.seekerconnect.SeekerConnectException
+import com.solanamobile.seekerconnect.SeekerConnectPresenter
 import com.solanamobile.seekerconnect.android.MwaSeekerLink
 import com.solanamobile.seekerconnect.android.SharedPreferencesAuthorizationCache
-import com.solanamobile.seekerconnect.compose.SeekerConnectDialogState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,10 +30,16 @@ import java.net.URL
 
 data class WalletUiState(
     val address: String? = null,
+    val walletName: String = "Solana wallet",
     val isLoading: Boolean = false,
+    val isConnecting: Boolean = false,
     val message: String? = null,
     val pendingReview: String? = null, // non-null = verified unsigned tx waiting for user approval
-    val mainnet: Boolean = false,
+    val mainnet: Boolean = true,
+    val defaultExpirySeconds: Int = JournalPreferences.DEFAULT_EXPIRY_SECONDS,
+    val walletBalances: WalletBalances? = null,
+    /** Raw failure message of the last connect attempt, shown once in a bottom sheet then cleared. */
+    val connectError: String? = null,
 )
 
 /** Verified, unsigned payment waiting for explicit approval (devnet direct / mainnet swap). Built only from a [VerifiedPayment] (independent simulation passed). */
@@ -57,11 +63,10 @@ private class PendingPayment(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    val dialogs = SeekerConnectDialogState()
-
     // Replace with your app's own domain and host a Digital Asset Links file there so
     // wallets can verify your app identity: https://docs.solanamobile.com/android-native/using_mobile_wallet_adapter
     // One Seeker Connect instance per chain (separate auth caches), switched by the POC network toggle.
+    // Library modal UI is suppressed via SeekerConnectPresenter.None because the app renders its own sheets (W03–W07, W3B).
     private fun makeSeekerConnect(mainnet: Boolean) = SeekerConnect(
         SeekerConnectConfig(
             // Wallets verify this URI against https://geckotap-id.bee-dev.workers.dev/.well-known/assetlinks.json
@@ -71,39 +76,114 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ),
         MwaSeekerLink(getApplication<Application>()),
         SharedPreferencesAuthorizationCache(getApplication<Application>(), if (mainnet) "geckotap_auth_mainnet" else "geckotap_auth_devnet"),
-        dialogs,
+        seekerPresenter(),
     )
 
+    private val journal = Journals.get(application)
     private val prefs = application.getSharedPreferences("geckotap_poc", android.content.Context.MODE_PRIVATE)
     private val scDevnet = makeSeekerConnect(false)
     private val scMainnet = makeSeekerConnect(true)
     private val seekerConnect get() = if (_uiState.value.mainnet) scMainnet else scDevnet
 
-    private val _uiState = MutableStateFlow(WalletUiState(mainnet = prefs.getBoolean(KEY_MAINNET, false)))
+    private val _uiState = MutableStateFlow(
+        WalletUiState(
+            mainnet = journal.preferences().network == Network.MAINNET,
+            defaultExpirySeconds = journal.preferences().defaultExpirySeconds,
+        ),
+    )
     val uiState: StateFlow<WalletUiState> = _uiState.asStateFlow()
+
+    private var balanceJob: kotlinx.coroutines.Job? = null
 
     init {
         scDevnet.authorization
-            .onEach { a -> if (!_uiState.value.mainnet) _uiState.update { it.copy(address = a?.accounts?.first()?.address) } }
+            .onEach { a ->
+                if (!_uiState.value.mainnet) {
+                    val addr = a?.accounts?.firstOrNull()?.address
+                    _uiState.update { it.copy(address = addr, walletName = WalletBalanceReader.walletDisplayName(a?.walletUriBase)) }
+                    if (addr != null) refreshBalances() else _uiState.update { it.copy(walletBalances = null) }
+                }
+            }
             .launchIn(viewModelScope)
         scMainnet.authorization
-            .onEach { a -> if (_uiState.value.mainnet) _uiState.update { it.copy(address = a?.accounts?.first()?.address) } }
+            .onEach { a ->
+                if (_uiState.value.mainnet) {
+                    val addr = a?.accounts?.firstOrNull()?.address
+                    _uiState.update { it.copy(address = addr, walletName = WalletBalanceReader.walletDisplayName(a?.walletUriBase)) }
+                    if (addr != null) refreshBalances() else _uiState.update { it.copy(walletBalances = null) }
+                }
+            }
             .launchIn(viewModelScope)
         viewModelScope.launch { scDevnet.restore(); scMainnet.restore() }
     }
 
-    /** POC network toggle. Mainnet = Stage C swap path; every mainnet tx still needs explicit approval. */
-    fun toggleNetwork() {
-        pending = null
-        val mainnet = !_uiState.value.mainnet
-        prefs.edit().putBoolean(KEY_MAINNET, mainnet).apply()
-        val sc = if (mainnet) scMainnet else scDevnet
-        _uiState.update { it.copy(mainnet = mainnet, pendingReview = null, address = sc.authorization.value?.accounts?.firstOrNull()?.address, message = "Network: ${if (mainnet) "MAINNET (real funds)" else "devnet"}") }
+    /** T042: Reads USDC + SOL balances on the active network from phone's public RPC. Never invents balances. */
+    fun refreshBalances() {
+        val addr = _uiState.value.address ?: return
+        val net = if (_uiState.value.mainnet) Network.MAINNET else Network.DEVNET
+        val rpcUrl = if (net == Network.MAINNET) PocHttp.MAINNET_RPC else PocHttp.DEVNET_RPC
+        balanceJob?.cancel()
+        _uiState.update { it.copy(walletBalances = WalletBalances(net)) }
+        balanceJob = viewModelScope.launch {
+            val result = WalletBalanceReader.fetch(PocWalletBalanceRpc(PocRpcClient(rpcUrl)), addr, net)
+            if (_uiState.value.address == addr && _uiState.value.mainnet == (net == Network.MAINNET)) {
+                _uiState.update { it.copy(walletBalances = result) }
+            }
+        }
     }
 
-    fun connect(host: ComponentActivity) = host.lifecycleScope.launch {
-        perform { seekerConnect.connect(host); null }
+    /** Network switch bound to [PaymentJournal] (FR-022a, T030). */
+    fun setNetwork(network: Network) {
+        pending = null
+        val mainnet = network == Network.MAINNET
+        SettingsModel.selectNetwork(journal, network)
+        val sc = if (mainnet) scMainnet else scDevnet
+        val auth = sc.authorization.value
+        val addr = auth?.accounts?.firstOrNull()?.address
+        _uiState.update {
+            it.copy(
+                mainnet = mainnet,
+                pendingReview = null,
+                address = addr,
+                walletName = WalletBalanceReader.walletDisplayName(auth?.walletUriBase),
+                walletBalances = null,
+                message = "Network: ${if (mainnet) "MAINNET (real funds)" else "devnet"}",
+            )
+        }
+        if (addr != null) refreshBalances()
     }
+
+    fun setDefaultExpiry(seconds: Int) {
+        val next = SettingsModel.updateDefaultExpiry(journal, seconds)
+        _uiState.update { it.copy(defaultExpirySeconds = next.defaultExpirySeconds) }
+    }
+
+    /** POC network toggle (kept for developer harness). */
+    fun toggleNetwork() = setNetwork(if (_uiState.value.mainnet) Network.DEVNET else Network.MAINNET)
+
+    private var connectJob: kotlinx.coroutines.Job? = null
+
+    fun connect(host: ComponentActivity) {
+        connectJob?.cancel()
+        connectJob = host.lifecycleScope.launch {
+            _uiState.update { it.copy(connectError = null, isConnecting = true) }
+            try {
+                perform { seekerConnect.connect(host); null }
+            } finally {
+                _uiState.update { it.copy(isConnecting = false) }
+            }
+            val m = _uiState.value.message
+            if (ShellModel.connectFailure(m) != null) _uiState.update { it.copy(connectError = m, message = null) }
+        }
+    }
+
+    fun cancelConnect() {
+        connectJob?.cancel()
+        connectJob = null
+        _uiState.update { it.copy(isConnecting = false, connectError = null, message = null) }
+    }
+
+    fun clearConnectError() = _uiState.update { it.copy(connectError = null) }
 
     fun signMessage(host: ComponentActivity, message: String) = host.lifecycleScope.launch {
         perform {
@@ -121,10 +201,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun walletSessions(host: ComponentActivity): WalletSessions = object : WalletSessions {
         override suspend fun <T> withSigner(payer: String, block: suspend (WalletSigner) -> T): T =
             withWalletSession(host, payer) {
+                Log.i(PAY_TAG, "wallet session: requesting authorization")
                 seekerConnect.transact(host) { auth ->
                     val acct = auth.accounts.firstOrNull()?.address
                     check(acct == payer) { "Wallet account changed ($acct != $payer)" }
-                    block(WalletSigner { signTransactions(listOf(it)).single() })
+                    Log.i(PAY_TAG, "wallet session: authorized, requesting signature")
+                    block(WalletSigner { signTransactions(listOf(it)).single().also { Log.i(PAY_TAG, "wallet session: signature returned") } })
                 }
             }
     }
@@ -489,10 +571,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (prefs.getBoolean(KEY_FRESH_AUTH, false)) seekerConnect.disconnect() // local forget only
         val result = try {
             block()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: SeekerConnectException) {
             if (e.code != SeekerConnectException.Code.AUTHORIZATION_DECLINED || prefs.getBoolean(KEY_FRESH_AUTH, false)) throw e
             prefs.edit().putBoolean(KEY_FRESH_AUTH, true).apply()
             Log.i(TAG, "reauthorize declined; switching to fresh-authorize-per-session")
+            Log.i(PAY_TAG, "wallet session: reauthorize declined, retrying with fresh authorize")
             block()
         }
         val now = seekerConnect.authorization.value?.accounts?.firstOrNull()?.address
@@ -505,6 +590,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val message = action()
             _uiState.update { it.copy(message = message) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: SeekerConnectException) {
             _uiState.update { it.copy(message = "Failed: ${e.code} ${e.message ?: ""}") }
         } catch (e: Exception) {
@@ -514,8 +601,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private companion object {
-        const val TAG = "GeckoTapPoc"
+    internal companion object {
+        private const val TAG = "GeckoTapPoc"
+        private const val PAY_TAG = "GeckoTapPay"
+
+        internal fun seekerPresenter(): SeekerConnectPresenter = SeekerConnectPresenter.None
 
         /** Owner-provided devnet merchant wallet (public address only). */
         const val TEST_MERCHANT = "7RC8rc3AXNVZ45yyyPkoMTbQetBFfsZwNpoPDz8QUvN2"

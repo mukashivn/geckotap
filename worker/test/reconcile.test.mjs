@@ -47,7 +47,10 @@ test('real T04 payment: discovered by reference, credited once, FINALIZED', asyn
   assert.equal(body.paid, true);
   assert.equal(body.status, 'FINALIZED');
   assert.equal(body.receipts.length, 1);
-  assert.deepEqual({ ...body.receipts[0], verifiedAt: null }, { signature: SIG, slot: 530768446, amountAtomic: '100000', commitment: 'finalized', duplicate: false, late: false, timingUnknown: false, verifiedAt: null });
+  assert.deepEqual({ ...body.receipts[0], verifiedAt: null }, {
+    signature: SIG, slot: 530768446, amountAtomic: '100000', commitment: 'finalized', duplicate: false, late: false, timingUnknown: false, verifiedAt: null,
+    payer: 'G34J3XHNpqZ2LFckMK4KTbSkguYVRf9rGoCDz27ynB2y', debitAtomic: '100000', debitMint: fx.invoice.mint, chainFeeLamports: 80000,
+  });
   assert.equal(body.requiresReconciliation, false);
 });
 

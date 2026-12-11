@@ -29,6 +29,8 @@ class RpcException(message: String) : IllegalStateException(message)
 /** The blockhash can no longer land: the transaction was definitely NOT broadcast (or cannot ever land). Safe to discard and rebuild. */
 class BlockhashExpiredException(message: String) : IllegalStateException(message)
 
+class QuoteExpiredBeforeBroadcastException : IllegalStateException("Quote expired before broadcast")
+
 interface Clock {
     fun nowMs(): Long
     suspend fun delay(ms: Long)
@@ -75,6 +77,8 @@ class VerifiedPayment internal constructor(
     val lookupTableCount: Int,
     val simMerchantDelta: Long,
     val simUnitsConsumed: Long,
+    /** Swap only: verified Jupiter route plan + resolved accounts (see [SwapVerifier.Summary.routeFingerprint]). */
+    val routeFingerprint: String? = null,
 )
 
 class SignedPayment(
@@ -127,11 +131,14 @@ class PaymentCoordinator(
         val sim = independentSimulation(build.unsignedTx, merchantAta, build.merchantAtaExists)
         check(sim.first == req.amountAtomic) { "independent simulation: merchant delta ${sim.first} != ${req.amountAtomic}" }
         check(priority <= priorityCapLamports) { "priority fee $priority > cap $priorityCapLamports" }
+        log("VERIFIED build: ${if (swap != null) "swap" else "direct"} priority=$priority cuLimit=$cuLimit ixs=$ixCount createsAta=$createsAta " +
+            "alts=${tables.size} simUnits=${sim.second} lastValid=${build.lastValidBlockHeight}" +
+            (swapSummary?.let { " quotedIn=${it.quotedInAtomic} maxIn=${it.maxInAtomic} slip=${it.slippageBps} out=${it.swapOutAtomic} route=${it.routeFingerprint.take(12)}" } ?: ""))
 
         return VerifiedPayment(
             req, expected, swap, build.unsignedTx, build.lastValidBlockHeight, build.invoiceId, lookupTables, createsAta, priority, cuLimit, ixCount,
             swapSummary?.quotedInAtomic, swapSummary?.maxInAtomic, swapSummary?.slippageBps, swapSummary?.swapOutAtomic, swapSummary?.lookupTables?.size ?: 0,
-            sim.first, sim.second,
+            sim.first, sim.second, swapSummary?.routeFingerprint,
         )
     }
 
@@ -158,18 +165,24 @@ class PaymentCoordinator(
         val sig = b58(signed.signatures[0])
         val diff: List<String>
         val priority: Long
+        var signedCu = ""
         try {
             if (v.swap != null) {
                 diff = SwapVerifier.checkSignedAgainstSent(sentMsg, signed.message, v.lookupTables, b58)
-                priority = SwapVerifier.verify(signed.message, v.expected, v.swap, v.lookupTables, b58).priorityFeeLamports
+                priority = SwapVerifier.verify(signed.message, v.expected, v.swap, v.lookupTables, b58).also {
+                    signedCu = "cuLimit=${it.computeUnitLimit} cuPrice=${it.computeUnitPriceMicroLamports} ixs=${it.instructionCount}"
+                }.priorityFeeLamports
             } else {
                 diff = PaymentVerifier.checkSignedAgainstSent(sentMsg, signed.message, b58)
-                priority = PaymentVerifier.verify(signed.message, v.expected, b58).priorityFeeLamports
+                priority = PaymentVerifier.verify(signed.message, v.expected, b58).also {
+                    signedCu = "cuLimit=${it.computeUnitLimit} cuPrice=${it.computeUnitPriceMicroLamports} ixs=${it.instructionCount}"
+                }.priorityFeeLamports
             }
         } catch (e: PaymentVerifier.VerificationException) {
             log("SIGNED REJECTED (not sent) sig=$sig ${e.message}")
             throw e
         }
+        log("SIGNED by wallet: priority=$priority reviewed=$approvedPriorityFeeLamports built=${v.priorityFeeLamports} $signedCu walletChanges=$diff")
         if (priority != approvedPriorityFeeLamports) {
             log("SIGNED REJECTED (not sent) sig=$sig fee $priority != reviewed $approvedPriorityFeeLamports")
             throw PaymentVerifier.FeeChangedException(approvedPriorityFeeLamports, priority)
@@ -180,11 +193,15 @@ class PaymentCoordinator(
     suspend fun blocksLeft(lastValidBlockHeight: Long): Long = lastValidBlockHeight - rpc.blockHeight()
 
     /** Broadcasts the SAME signed bytes; retries only RPC-lag `BlockhashNotFound` while the blockhash can still be valid. */
-    suspend fun send(signed: SignedPayment, lastValidBlockHeight: Long): String {
+    suspend fun send(signed: SignedPayment, lastValidBlockHeight: Long, canBroadcast: () -> Boolean = { true }): String {
         val left0 = blocksLeft(lastValidBlockHeight)
         log("SEND blocksLeft=$left0")
         if (left0 <= 0) throw BlockhashExpiredException("EXPIRED before send (blockhash too old by ${-left0} blocks): NOT sent, no funds spent. Prepare again.")
         repeat(SEND_ATTEMPTS) { attempt ->
+            if (!canBroadcast()) {
+                if (attempt == 0) throw QuoteExpiredBeforeBroadcastException()
+                throw RpcException("Quote expired after RPC send attempt; check signature only")
+            }
             try {
                 val got = rpc.send(signed.signedTx)
                 check(got == signed.signature) { "RPC returned different signature $got" }

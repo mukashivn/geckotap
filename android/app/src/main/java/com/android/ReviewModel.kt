@@ -79,6 +79,17 @@ object ReviewModel {
 
     const val MAX_EXTRA_SIGN_REQUESTS = 1
 
+    enum class ChainPhase { SENDING, CONFIRMING, VERIFYING }
+
+    data class ChainStepState(val label: String, val done: Boolean, val active: Boolean)
+
+    fun chainSteps(phase: ChainPhase): List<ChainStepState> = listOf(
+        ChainStepState("Approved", done = true, active = false),
+        ChainStepState("Sent", done = phase != ChainPhase.SENDING, active = phase == ChainPhase.SENDING),
+        ChainStepState("Confirming", done = phase == ChainPhase.VERIFYING, active = phase == ChainPhase.CONFIRMING),
+        ChainStepState("Complete", done = false, active = phase == ChainPhase.VERIFYING),
+    )
+
     /** Three-case expiry rule. [extraSignRequests] = sign requests already made beyond the first for this approval. */
     fun nextAfterDelay(quoteExpired: Boolean, blockhashExpired: Boolean, sendState: SendState, extraSignRequests: Int): Next = when {
         sendState != SendState.NOT_SENT -> Next.LOOKUP_ONLY

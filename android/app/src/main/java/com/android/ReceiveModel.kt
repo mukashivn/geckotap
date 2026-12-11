@@ -82,9 +82,14 @@ object ReceiveModel {
         InvoiceStatus.OPEN, InvoiceStatus.EXPIRED -> nowMs <= expiresAtMs + POLL_GRACE_MS
     }
 
-    /** Receipts reported by the Worker verifier. Payer/debit stay null (merchant cannot know them; never invented). */
+    /** True when a finalized receipt with a known signature lacks chain fee enrichment (eligible for one-shot read-only refresh). */
+    fun needsEnrichment(receipt: JournalReceipt?): Boolean =
+        receipt != null && receipt.commitment == Commitment.FINALIZED && receipt.signature.isNotBlank() && receipt.chainFeeLamports == null
+
+    /** Receipts reported by the Worker verifier; actuals stay null when unknown (never invented). */
     fun toJournalReceipts(verifyResponse: JSONObject, invoice: JournalInvoice): List<JournalReceipt> {
         val arr = verifyResponse.optJSONArray("receipts") ?: return emptyList()
+        fun JSONObject.optNonNullString(k: String): String? = if (!has(k) || isNull(k)) null else getString(k)
         return (0 until arr.length()).map { i ->
             val r = arr.getJSONObject(i)
             JournalReceipt(
@@ -92,7 +97,10 @@ object ReceiveModel {
                 slot = if (r.isNull("slot")) null else r.getLong("slot"),
                 merchantCreditAtomic = r.getString("amountAtomic").toLong(),
                 commitment = if (r.getString("commitment") == "finalized") Commitment.FINALIZED else Commitment.CONFIRMED,
-                payer = null, debitAtomic = null, debitMint = null, chainFeeLamports = null,
+                payer = r.optNonNullString("payer"),
+                debitAtomic = r.optNonNullString("debitAtomic")?.toLongOrNull(),
+                debitMint = r.optNonNullString("debitMint"),
+                chainFeeLamports = if (!r.has("chainFeeLamports") || r.isNull("chainFeeLamports")) null else r.getLong("chainFeeLamports"),
                 duplicate = r.getBoolean("duplicate"), late = r.getBoolean("late"),
                 verifiedAtMs = Instant.parse(r.getString("verifiedAt")).toEpochMilli(),
                 timingUnknown = r.optBoolean("timingUnknown", false),

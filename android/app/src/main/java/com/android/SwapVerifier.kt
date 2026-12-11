@@ -65,6 +65,8 @@ object SwapVerifier {
         val priorityFeeLamports: Long,
         val instructionCount: Int,
         val lookupTables: List<String>,
+        /** Hash of the Jupiter route plan bytes and resolved swap accounts. Amount fields and blockhash are excluded. */
+        val routeFingerprint: String,
     )
 
     private fun fail(code: String, detail: String? = null): Nothing = throw PaymentVerifier.VerificationException(code, detail)
@@ -158,7 +160,10 @@ object SwapVerifier {
         val platformFee = sw.data[off + 18].toInt() and 0xFF
         if (out < e.amountAtomic) fail("SWAP_OUT_BELOW_AMOUNT", "$out")
         if (platformFee != 0) fail("SWAP_PLATFORM_FEE")
-        val maxIn = BigInteger.valueOf(quotedIn).multiply(BigInteger.valueOf(10_000L + slippage)).add(BigInteger.valueOf(9_999)).divide(BigInteger.valueOf(10_000)).toLong()
+        if (quotedIn <= 0 || s.maxInAtomic <= 0) fail("SWAP_MAX_IN_MISMATCH", "nonpositive input")
+        val bounded = BigInteger.valueOf(quotedIn).multiply(BigInteger.valueOf(10_000L + slippage)).add(BigInteger.valueOf(9_999)).divide(BigInteger.valueOf(10_000))
+        if (bounded > BigInteger.valueOf(Long.MAX_VALUE)) fail("SWAP_MAX_IN_MISMATCH", "input overflow")
+        val maxIn = bounded.toLong()
         if (maxIn != s.maxInAtomic) fail("SWAP_MAX_IN_MISMATCH", "$maxIn != ${s.maxInAtomic}")
         val sa = sw.accountIndexes.map(::key)
         if (sa.size < 13 || sa[2] != e.payer || sa[3] != payerInputAta || sa[6] != payerUsdcAta || sa[7] != s.inputMint || sa[8] != e.mint) {
@@ -166,7 +171,13 @@ object SwapVerifier {
         }
 
         // Everything else: ComputeBudget, setup before the swap, cleanup / merchant ATA create after it.
+        // Native SOL: the wSOL ATA must be created with non-idempotent Create, so the whole tx reverts if the payer
+        // already holds one; only then may cleanup close it.
+        val native = s.inputMint == NATIVE_MINT
+        var freshWsol = 0
+        var closesWsol = 0
         var createsMerchantAta = false
+        var wrapped = 0L
         var cuLimit: Long? = null
         var cuPrice: Long? = null
         for (i in 0 until tail) {
@@ -183,9 +194,15 @@ object SwapVerifier {
                     }
                 }
                 ATA -> {
+                    val inputSetup = i < swapAt && a == listOf(e.payer, payerInputAta, e.payer, s.inputMint, SYSTEM, TOKEN)
+                    if (native && inputSetup) {
+                        if (!ix.data.contentEquals(byteArrayOf(0))) fail("SETUP_POLICY", "wSOL account must be created fresh")
+                        freshWsol++
+                        continue
+                    }
                     if (!ix.data.contentEquals(byteArrayOf(1))) fail("SETUP_POLICY", "ATA ix $i")
                     when {
-                        i < swapAt && a == listOf(e.payer, payerInputAta, e.payer, s.inputMint, SYSTEM, TOKEN) -> Unit
+                        inputSetup -> Unit
                         i < swapAt && a == listOf(e.payer, payerUsdcAta, e.payer, e.mint, SYSTEM, TOKEN) -> Unit
                         i > swapAt && !createsMerchantAta && a == listOf(e.payer, merchantAta, e.recipient, e.mint, SYSTEM, TOKEN) -> createsMerchantAta = true
                         else -> fail("SETUP_POLICY", "ATA accounts ix $i")
@@ -194,19 +211,23 @@ object SwapVerifier {
                 SYSTEM -> { // wrap SOL: payer -> own wSOL ATA, at most max input
                     if (s.inputMint != NATIVE_MINT || i > swapAt || ix.data.size != 12 || le(ix.data, 0, 4) != 2L) fail("SETUP_POLICY", "system ix $i")
                     if (a != listOf(e.payer, payerInputAta)) fail("SETUP_POLICY", "system accounts ix $i")
-                    if (le(ix.data, 4, 8) > maxIn) fail("SETUP_POLICY", "wrap amount")
+                    val amount = le(ix.data, 4, 8)
+                    if (amount <= 0 || amount > maxIn - wrapped) fail("SETUP_POLICY", "total wrap amount")
+                    wrapped += amount
                 }
                 TOKEN -> {
                     val op = ix.data.firstOrNull()?.toInt()
                     when {
                         op == 17 && ix.data.size == 1 && i < swapAt && s.inputMint == NATIVE_MINT && a == listOf(payerInputAta) -> Unit // SyncNative
-                        op == 9 && ix.data.size == 1 && i > swapAt && s.inputMint == NATIVE_MINT && a == listOf(payerInputAta, e.payer, e.payer) -> Unit // close wSOL -> payer
+                        op == 9 && ix.data.size == 1 && i > swapAt && s.inputMint == NATIVE_MINT && a == listOf(payerInputAta, e.payer, e.payer) -> closesWsol++ // close wSOL -> payer
                         else -> fail("SETUP_POLICY", "token ix $i")
                     }
                 }
                 else -> fail("SETUP_POLICY", "${programs[i]} at $i")
             }
         }
+
+        if (native && (freshWsol != 1 || closesWsol != 1)) fail("SETUP_POLICY", "native SOL needs one fresh wSOL account and one close")
 
         val price = cuPrice ?: 0L
         if (price < 0 || price > 1_000_000_000L) fail("PRIORITY_FEE_TOO_HIGH")
@@ -216,9 +237,46 @@ object SwapVerifier {
 
         return Summary(
             b58(d.recentBlockhash), s.inputMint, quotedIn, maxIn, slippage, out, createsMerchantAta, cuLimit, cuPrice, priority,
-            d.instructions.size, d.lookups.map { b58(it.tableKey) },
+            d.instructions.size, d.lookups.map { b58(it.tableKey) }, routeFingerprint(sw.data, sa, s.inputMint, e.mint),
         )
     }
+
+    /**
+     * Route identity = route plan (DEX steps) + pool accounts. Jupiter picks one of its shared program authorities per request for
+     * the SAME route (observed on mainnet 2026-12-11: identical pools, amounts and units, different fingerprint every build).
+     * The authority choice (data[8] `id`, account 1, and its token accounts 4/5) is normalized ONLY when those accounts are exactly
+     * the PDA for that id (seeds "authority" + id under the Jupiter program) and its ATAs for the input mint / USDC. Anything else
+     * stays raw, so the fingerprint can only get stricter, never looser. Amount fields are dropped as before.
+     */
+    internal fun routeFingerprint(data: ByteArray, accounts: List<String>, inputMint: String? = null, usdcMint: String? = null): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val auth = if (inputMint != null && usdcMint != null) jupiterAuthority(data, accounts, inputMint, usdcMint) else null
+        if (auth == null) {
+            md.update(data, 0, data.size - 19)
+            accounts.forEach { md.update(0); md.update(it.encodeToByteArray()) }
+        } else {
+            md.update(data, 0, 8)
+            md.update(data, 9, data.size - 19 - 9)
+            accounts.forEach { md.update(0); md.update((auth[it] ?: it).encodeToByteArray()) }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** Placeholders for Jupiter's shared authority and its two token accounts, or null when they are not the expected derived addresses. */
+    private fun jupiterAuthority(data: ByteArray, accounts: List<String>, inputMint: String, usdcMint: String): Map<String, String>? = runCatching {
+        if (data.size < 9 + 19 || accounts.size < 6) return null
+        val id = data[8].toInt() and 0xFF
+        val authority = PaymentVerifier.base58Encode(
+            PaymentVerifier.programAddress(listOf("authority".encodeToByteArray(), byteArrayOf(id.toByte())), SolanaPay.base58Decode(JUPITER_V6)!!),
+        )
+        if (accounts[1] != authority) return null
+        if (accounts[4] != PaymentVerifier.associatedTokenAddress(authority, inputMint)) return null
+        if (accounts[5] != PaymentVerifier.associatedTokenAddress(authority, usdcMint)) return null
+        mapOf(accounts[1] to "#authority", accounts[4] to "#authSrc", accounts[5] to "#authDst")
+    }.getOrNull()
+
+    /** Jupiter shared-authority id of a verified swap (diagnostics). */
+    internal fun jupiterAuthorityId(data: ByteArray): Int = if (data.size > 8) data[8].toInt() and 0xFF else -1
 
     /**
      * Wallet may only add/replace ComputeBudget instructions. Everything else (resolved accounts,

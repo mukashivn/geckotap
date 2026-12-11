@@ -23,7 +23,17 @@ export interface VerifyTerms {
 }
 
 export type VerifyResult =
-  | { ok: true; slot: number; blockTime: number | null; amountAtomic: bigint; payer: string; transferIndex: number }
+  | {
+      ok: true;
+      slot: number;
+      blockTime: number | null;
+      amountAtomic: bigint;
+      payer: string;
+      transferIndex: number;
+      feeLamports: number | null;
+      debitMint: string | null;
+      debitAtomic: bigint | null;
+    }
   | { ok: false; code: VerifyCode; detail?: string };
 
 export type VerifyCode =
@@ -99,5 +109,55 @@ export function verifyPaymentTx(tx: any, t: VerifyTerms): VerifyResult {
   const delta = bal(meta.postTokenBalances) - bal(meta.preTokenBalances);
   if (delta !== t.amountAtomic) return fail('BALANCE_DELTA_MISMATCH', `${delta} != ${t.amountAtomic}`);
 
-  return { ok: true, slot: tx.slot, blockTime: tx.blockTime ?? null, amountAtomic: delta, payer: staticKeys[0], transferIndex: matches[0] };
+  const feeLamports = typeof meta.fee === 'number' && Number.isFinite(meta.fee) && meta.fee >= 0 ? Math.trunc(meta.fee) : null;
+  const { debitMint, debitAtomic } = extractPayerTokenDebit(meta, keys, payer, t.mint);
+
+  return {
+    ok: true,
+    slot: tx.slot,
+    blockTime: tx.blockTime ?? null,
+    amountAtomic: delta,
+    payer,
+    transferIndex: matches[0],
+    feeLamports,
+    debitMint,
+    debitAtomic,
+  };
+}
+
+/** Extracts actual payer SPL token debit from pre/post token balances when both sides exist; never invents missing figures. */
+function extractPayerTokenDebit(meta: any, _keys: string[], payer: string, expectedMint: string): { debitMint: string | null; debitAtomic: bigint | null } {
+  const preArr: any[] = meta.preTokenBalances ?? [];
+  const postArr: any[] = meta.postTokenBalances ?? [];
+  if (preArr.length === 0 || postArr.length === 0) return { debitMint: null, debitAtomic: null };
+
+  const preByIdx = new Map<string, bigint>();
+  const postByIdx = new Map<string, bigint>();
+  const mintsSeen = new Set<string>();
+  for (const b of preArr) {
+    if (b?.owner !== payer || !b?.mint) continue;
+    const key = `${b.accountIndex}:${b.mint}`;
+    preByIdx.set(key, (preByIdx.get(key) ?? 0n) + BigInt(b.uiTokenAmount.amount));
+    mintsSeen.add(b.mint);
+  }
+  for (const b of postArr) {
+    if (b?.owner !== payer || !b?.mint) continue;
+    const key = `${b.accountIndex}:${b.mint}`;
+    postByIdx.set(key, (postByIdx.get(key) ?? 0n) + BigInt(b.uiTokenAmount.amount));
+  }
+  // Compute net debit (pre - post) per mint owned by payer across matched pre/post entries.
+  const mintDebit = new Map<string, bigint>();
+  for (const [key, pre] of preByIdx) {
+    const post = postByIdx.get(key);
+    if (post === undefined) continue; // missing post entry is not proof of full drain without knowing account close
+    const mint = key.slice(key.indexOf(':') + 1);
+    const diff = pre - post;
+    if (diff > 0n) mintDebit.set(mint, (mintDebit.get(mint) ?? 0n) + diff);
+  }
+  for (const [mint, amt] of mintDebit) {
+    if (mint !== expectedMint && amt > 0n) return { debitMint: mint, debitAtomic: amt };
+  }
+  const directDebit = mintDebit.get(expectedMint);
+  if (directDebit !== undefined && directDebit > 0n) return { debitMint: expectedMint, debitAtomic: directDebit };
+  return { debitMint: null, debitAtomic: null };
 }

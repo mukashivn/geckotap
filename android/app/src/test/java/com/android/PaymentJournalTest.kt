@@ -77,6 +77,14 @@ class PaymentJournalTest {
         assertEquals("PayerX", r.payer)
         assertTrue(r.duplicate)
         assertNull(r.debitAtomic)
+
+        // Forward enrichment: initial null fee gets filled when refresh delivers non-null fee.
+        j.upsertReceipt(receipt(sig = "sig-enrich", c = Commitment.FINALIZED))
+        assertNull(j.receipt(walletA, Network.MAINNET, "sig-enrich")!!.chainFeeLamports)
+        j.upsertReceipt(receipt(sig = "sig-enrich", c = Commitment.FINALIZED).copy(chainFeeLamports = 5_112L, payer = "PayerY"))
+        val enriched = j.receipt(walletA, Network.MAINNET, "sig-enrich")!!
+        assertEquals(5_112L, enriched.chainFeeLamports)
+        assertEquals("PayerY", enriched.payer)
     }
 
     @Test

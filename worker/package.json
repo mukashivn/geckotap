@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --local --ip 127.0.0.1",
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev --local --ip 127.0.0.1",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.mjs"
   },
   "devDependencies": {

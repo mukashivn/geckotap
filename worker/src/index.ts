@@ -22,6 +22,8 @@ const fallbackStore = new MemoryStore();
 let market: MarketService | undefined;
 // Per-isolate request throttle keyed by CF-Connecting-IP (T005). Soft limit: isolates do not share state.
 const rateLimiter = new RateLimiter();
+// Phone RPC proxy has its own bucket: confirmation polling is chatty (T005 soft brake, per isolate).
+const rpcRateLimiter = new RateLimiter({ max: 300 });
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -32,6 +34,7 @@ export default {
     return route(request, {
       market,
       rateLimiter,
+      rpcRateLimiter,
       store: env.DB ? new D1Store(env.DB) : fallbackStore,
       rpc: httpRpc({ devnet: env.SOLANA_DEVNET_RPC_URL, mainnet: env.SOLANA_MAINNET_RPC_URL }),
       now: () => Date.now(),

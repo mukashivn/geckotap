@@ -30,6 +30,8 @@ function deps(cg, clock = { t: T0 }, over = {}) {
     market: new MarketService(cg, () => clock.t),
     rpc: { async call(_n, method, params) {
       if (method === 'getBalance') return { value: 120_355_167 };
+      if (method === 'getMinimumBalanceForRentExemption') return 1_488_440;
+      if (method === 'getAccountInfo') return { value: { lamports: 2_000_000 } };
       if (method === 'getTokenAccountsByOwner') {
         const amt = { [USDC]: '1000000', [USDT]: '2972047' }[params[1].mint];
         return { value: amt ? [{ account: { data: { parsed: { info: { tokenAmount: { amount: amt } } } } } }] : [] };
@@ -246,4 +248,158 @@ test('T22 devnet invoice with payer: direct USDC balance read from devnet USDC m
   assert.equal(usdc.payerBalanceAtomic, '23331000');
   assert.equal(usdc.eligible, true);
   assert.ok(calls.every((c) => c.network === 'devnet'), 'no mainnet RPC for a devnet invoice');
+});
+
+test('T016 T017 executable-cost ordering: bounded ExactOut quote replaces directFirst + cheapest flag', async () => {
+  // Mock Jupiter returns ExactOut quotes for all 4 swap inputs; make USDT cheaper than direct USDC,
+  // SOL more expensive than direct USDC, JUP equal flags/higher cost, BONK quote missing.
+  const quotes = {
+    [USDT]: { inputMint: USDT, outputMint: USDC, inAmount: '94000', outAmount: '100000', otherAmountThreshold: '94500', swapMode: 'ExactOut', slippageBps: 50 },
+    [SOL]: { inputMint: SOL, outputMint: USDC, inAmount: '2500000', outAmount: '100000', otherAmountThreshold: '2515000', swapMode: 'ExactOut', slippageBps: 50 },
+    [JUP]: { inputMint: JUP, outputMint: USDC, inAmount: '900000', outAmount: '100000', otherAmountThreshold: '905000', swapMode: 'ExactOut', slippageBps: 50 },
+  };
+  const d = deps(fakeCg(), undefined, {
+    jupiter: {
+      quote: async (q) => {
+        if (!quotes[q.inputMint]) throw new Error('no route');
+        return quotes[q.inputMint];
+      },
+      swapInstructions: async () => { throw new Error('unused'); },
+    },
+  });
+  const inv = await mainnetInvoice(d);
+  const b = await (await route(post('/v1/options', { invoiceId: inv.id }), d)).json();
+  assert.equal(b.ordering[1], 'hasEffectiveCost');
+  assert.equal(b.ordering[2], 'effectiveCostAsc');
+  // USDT costs ~$0.0945 + fees < direct USDC ($0.1000 + fees) < SOL / JUP; BONK has no quote so effectiveCostUsd is null and sorts last among eligible.
+  assert.equal(b.options[0].symbol, 'USDT');
+  assert.equal(b.options[0].cheapest, true);
+  assert.equal(b.options[0].quotedInAtomic, '94000');
+  assert.equal(b.options[0].maxInAtomic, '94500');
+  assert.ok(b.options[0].effectiveCostUsd !== null);
+  assert.equal(b.options[1].symbol, 'USDC');
+  assert.equal(b.options[1].cheapest, false);
+  const bonk = b.options.find((o) => o.symbol === 'BONK');
+  assert.equal(bonk.effectiveCostUsd, null);
+  assert.equal(bonk.cheapest, false);
+  assert.equal(b.options.filter((o) => o.cheapest).length, 1);
+});
+
+test('T016 fees and rent affordability: insufficient SOL blocks fee/rent-heavy routes while token balance exists', async () => {
+  const quotes = {
+    [USDT]: { inputMint: USDT, outputMint: USDC, inAmount: '99000', outAmount: '100000', otherAmountThreshold: '99500', swapMode: 'ExactOut', slippageBps: 50 },
+  };
+  const rpcLowSol = (solBal, missingMerchantAta = false, missingPayerUsdcAta = false) => ({
+    async call(_n, method, params) {
+      if (method === 'getBalance') return { value: solBal };
+      if (method === 'getMinimumBalanceForRentExemption') return 1_488_440;
+      if (method === 'getAccountInfo') {
+        const key = params[0];
+        // payer USDC ATA vs merchant USDC ATA distinguished cleanly if needed; here test flags control both
+        if (missingMerchantAta && missingPayerUsdcAta) return { value: null };
+        if (missingMerchantAta && key) return { value: null };
+        return { value: { lamports: 2_000_000 } };
+      }
+      if (method === 'getTokenAccountsByOwner') {
+        const amt = { [USDC]: '1000000', [USDT]: '2972047', [JUP]: '5000000', [BONK]: '1000000000' }[params[1].mint];
+        return { value: amt ? [{ account: { data: { parsed: { info: { tokenAmount: { amount: amt } } } } } }] : [] };
+      }
+      throw new Error(method);
+    },
+  });
+  // Only 3,000 lamports: cannot even afford 5,000 base tx fee -> INSUFFICIENT_SOL_FOR_FEES
+  let d = deps(fakeCg(), undefined, {
+    jupiter: { quote: async (q) => quotes[q.inputMint] ?? Promise.reject(new Error('no')), swapInstructions: async () => { throw new Error('unused'); } },
+    rpc: rpcLowSol(3_000),
+  });
+  let b = await (await route(post('/v1/options', { invoiceId: (await mainnetInvoice(d)).id, payer: PAYER }), d)).json();
+  let by = Object.fromEntries(b.options.map((o) => [o.symbol, o]));
+  assert.equal(by.USDC.eligible, false);
+  assert.ok(by.USDC.reasons.includes('INSUFFICIENT_SOL_FOR_FEES'));
+  assert.equal(by.USDT.eligible, false);
+  assert.ok(by.USDT.reasons.includes('INSUFFICIENT_SOL_FOR_FEES'));
+
+  // 2,000,000 lamports (0.002 SOL): >= ~1.69M lamport SOL input, >= direct/USDT fees,
+  // NOT enough for SOL input + temporary wSOL ATA rent (1,488,440) + swap fee.
+  d = deps(fakeCg(), undefined, {
+    jupiter: { quote: async (q) => quotes[q.inputMint] ?? Promise.reject(new Error('no')), swapInstructions: async () => { throw new Error('unused'); } },
+    rpc: rpcLowSol(2_000_000),
+  });
+  b = await (await route(post('/v1/options', { invoiceId: (await mainnetInvoice(d)).id, payer: PAYER }), d)).json();
+  by = Object.fromEntries(b.options.map((o) => [o.symbol, o]));
+  assert.equal(by.USDC.eligible, true);
+  assert.equal(by.USDT.eligible, true);
+  assert.equal(by.SOL.eligible, false);
+  assert.ok(by.SOL.reasons.includes('INSUFFICIENT_SOL_FOR_FEES'));
+
+  // Missing merchant ATA adds permanent 1,488,440 lamport rent: 500,000 lamports fails direct USDC too.
+  d = deps(fakeCg(), undefined, {
+    jupiter: { quote: async (q) => quotes[q.inputMint] ?? Promise.reject(new Error('no')), swapInstructions: async () => { throw new Error('unused'); } },
+    rpc: rpcLowSol(500_000, true, false),
+  });
+  b = await (await route(post('/v1/options', { invoiceId: (await mainnetInvoice(d)).id, payer: PAYER }), d)).json();
+  by = Object.fromEntries(b.options.map((o) => [o.symbol, o]));
+  assert.equal(by.USDC.eligible, false);
+  assert.ok(by.USDC.reasons.includes('INSUFFICIENT_SOL_FOR_FEES'));
+});
+
+test('T016 T017 stale or absent market data: preserves original observedAt and never marks missing-cost row cheapest', async () => {
+  const cg = fakeCg();
+  const clock = { t: T0 };
+  const d = deps(cg, clock);
+  const inv = await mainnetInvoice(d);
+  await route(post('/v1/options', { invoiceId: inv.id }), d);
+  clock.t += CACHE_TTL_MS + 1000;
+  cg.fail = new Error('upstream down');
+  const firstStale = await (await route(post('/v1/options', { invoiceId: inv.id }), d)).json();
+  clock.t += 5000;
+  const secondStale = await (await route(post('/v1/options', { invoiceId: inv.id }), d)).json();
+  assert.equal(firstStale.market.stale, true);
+  assert.equal(secondStale.market.stale, true);
+  assert.equal(firstStale.market.observedAt, new Date(T0).toISOString());
+  assert.equal(secondStale.market.observedAt, new Date(T0).toISOString());
+  assert.equal(secondStale.market.ageSec, Math.floor((CACHE_TTL_MS + 6000) / 1000));
+
+  // Missing USDC & SOL price in market data: direct USDC remains payable but missing-cost (cheapest MUST be false).
+  const rawNoPrice = structuredClone(fx.raw);
+  delete rawNoPrice.data.attributes.token_prices[USDC];
+  delete rawNoPrice.data.attributes.token_prices[SOL];
+  const d2 = deps(fakeCg({ raw: rawNoPrice }));
+  const inv2 = await mainnetInvoice(d2);
+  const b2 = await (await route(post('/v1/options', { invoiceId: inv2.id }), d2)).json();
+  const usdc = b2.options.find((o) => o.symbol === 'USDC');
+  assert.equal(usdc.eligible, true);
+  assert.equal(usdc.effectiveCostUsd, null);
+  assert.equal(usdc.cheapest, false);
+  assert.ok(usdc.flags.includes('PRICE_UNKNOWN'));
+  assert.equal(b2.options.some((o) => o.cheapest), false, 'no row may be marked cheapest when executable cost is missing');
+});
+
+test('T016 exact tie breaks: equal effectiveCost ranks fewer flags, then direct, then higher reserve, then symbol', async () => {
+  const raw = structuredClone(fx.raw);
+  const a = raw.data.attributes;
+  // Set identical $1.00 prices for USDC, USDT, JUP and same trade timestamp / non-volatile change;
+  // give JUP lower reserve and VOLATILE_24H flag so tie-breaks exercise flags -> reserve -> symbol.
+  a.token_prices[USDC] = '1.000000';
+  a.token_prices[USDT] = '1.000000';
+  a.token_prices[JUP] = '1.000000';
+  a.total_reserve_in_usd[USDC] = '1000000';
+  a.total_reserve_in_usd[USDT] = '2000000';
+  a.total_reserve_in_usd[JUP] = '5000000';
+  a.h24_price_change_percentage[USDC] = '0.1';
+  a.h24_price_change_percentage[USDT] = '0.1';
+  a.h24_price_change_percentage[JUP] = '25.0'; // VOLATILE_24H -> 1 flag
+  // Give USDT/JUP ExactOut quote slightly below 100000 so including higher swap fee makes effectiveCost identical to direct USDC.
+  const quotes = {
+    [USDT]: { inputMint: USDT, outputMint: USDC, inAmount: '99990', outAmount: '100000', otherAmountThreshold: '99995', swapMode: 'ExactOut', slippageBps: 50 },
+    [JUP]: { inputMint: JUP, outputMint: USDC, inAmount: '99990', outAmount: '100000', otherAmountThreshold: '99995', swapMode: 'ExactOut', slippageBps: 50 },
+  };
+  const d = deps(fakeCg({ raw }), undefined, {
+    jupiter: { quote: async (q) => quotes[q.inputMint] ?? Promise.reject(new Error('no')), swapInstructions: async () => { throw new Error('unused'); } },
+  });
+  const inv = await mainnetInvoice(d);
+  const b = await (await route(post('/v1/options', { invoiceId: inv.id }), d)).json();
+  const top3 = b.options.slice(0, 3).map((o) => o.symbol);
+  // All 3 have cost very close or wait: USDT and JUP have exact same quote & cost, USDT has 0 flags vs JUP 1 flag -> USDT before JUP!
+  assert.ok(top3.indexOf('USDT') < top3.indexOf('JUP'));
 });

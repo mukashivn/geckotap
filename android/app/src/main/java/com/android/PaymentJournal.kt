@@ -39,8 +39,11 @@ enum class InvoiceStatus { OPEN, PENDING, CONFIRMED, FINALIZED, EXPIRED }
 enum class AttemptState(val rank: Int) {
     BUILT(0), SIGNING(1), REJECTED(1), FAILED(1), SUBMITTED(2), UNKNOWN(3), VERIFIED(4);
 
-    /** States after the wallet/network was reached must not regress to an earlier phase. */
-    fun canBeReplacedBy(next: AttemptState) = next.rank >= rank
+    /**
+     * States after the wallet/network was reached must not regress to an earlier phase. Exception: a sent or ambiguous attempt
+     * may become FAILED once the chain proves it can never land (expired blockhash, on-chain error, server rejection).
+     */
+    fun canBeReplacedBy(next: AttemptState) = next.rank >= rank || (next == FAILED && (this == SUBMITTED || this == UNKNOWN))
 }
 
 enum class Commitment(val rank: Int) { CONFIRMED(1), FINALIZED(2) }

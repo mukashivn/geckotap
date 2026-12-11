@@ -18,3 +18,4 @@ local.properties
 
 # Phase 0 POC phone RPC (may contain API key)
 poc-rpc.properties
+release-signing.properties

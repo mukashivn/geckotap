@@ -20,18 +20,27 @@ data class ActiveInvoice(
     val qr: String,
     val amountAtomic: Long,
     val recipient: String,
+    val createdAtMs: Long,
     val expiresAtMs: Long,
     val status: InvoiceStatus,
     val network: Network,
     val receipts: List<JournalReceipt> = emptyList(),
     /** Local cancel only: stops this device waiting. It does NOT revoke the invoice; a later payment can still land. */
     val cancelledLocally: Boolean = false,
-)
+    /** Worker hint: the payer pressed Cancel before sending (ISO time). Not a status: the invoice stays OPEN and can still be paid. */
+    val payerDeclinedAt: String? = null,
+    /** The merchant tapped "Show QR again" for this decline; a newer decline shows the screen again. */
+    val declineDismissedAt: String? = null,
+) {
+    val showPayerCancelled: Boolean
+        get() = status == InvoiceStatus.OPEN && !cancelledLocally && payerDeclinedAt != null && payerDeclinedAt != declineDismissedAt
+}
 
 data class ReceiveUiState(
     val busy: Boolean = false,
     val error: String? = null,
     val invoice: ActiveInvoice? = null,
+    val usdcAccountFound: Boolean? = null,
 )
 
 class ReceiveViewModel(application: Application) : AndroidViewModel(application) {
@@ -39,10 +48,31 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
     private val _state = MutableStateFlow(ReceiveUiState())
     val state: StateFlow<ReceiveUiState> = _state.asStateFlow()
     private var pollJob: Job? = null
+    private var ataCheckJob: Job? = null
 
     fun defaultExpirySeconds(): Int = ReceiveModel.expirySeconds(journal.preferences())
 
     fun clearError() = _state.update { it.copy(error = null) }
+
+    /** Best-effort read-only check for recipient's USDC token account (W11 vs W16). Null when unknown. */
+    fun checkUsdcAccount(recipient: String?, network: Network) {
+        ataCheckJob?.cancel()
+        if (recipient == null || !SolanaPay.isPubkey(recipient)) {
+            _state.update { it.copy(usdcAccountFound = null) }
+            return
+        }
+        val solNet = if (network == Network.MAINNET) SolanaPay.Network.MAINNET else SolanaPay.Network.DEVNET
+        val mint = SolanaPay.USDC.getValue(solNet).mint
+        val rpcUrl = if (network == Network.MAINNET) PocHttp.MAINNET_RPC else PocHttp.DEVNET_RPC
+        ataCheckJob = viewModelScope.launch {
+            val found = runCatching {
+                val ata = PaymentVerifier.associatedTokenAddress(recipient, mint)
+                val acc = PocRpcClient(rpcUrl).accounts(listOf(ata)).firstOrNull()
+                acc != null && acc.owner == PaymentVerifier.TOKEN_PROGRAM
+            }.getOrNull()
+            _state.update { it.copy(usdcAccountFound = found) }
+        }
+    }
 
     /** Creates the invoice on the Worker, stores it in the device journal, then starts showing the QR. */
     fun create(wallet: String, network: Network, amountText: String, recipient: String, label: String?) {
@@ -75,7 +105,7 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
 
     private fun fail(msg: String) = _state.update { it.copy(busy = false, error = msg) }
 
-    private fun JournalInvoice.toActive(qr: String) = ActiveInvoice(id, qr, amountAtomic, recipient, expiresAtMs, status, network)
+    private fun JournalInvoice.toActive(qr: String) = ActiveInvoice(id, qr, amountAtomic, recipient, createdAtMs, expiresAtMs, status, network)
 
     /** Verification loop; call again on every foreground return (the loop is cancelled when the screen stops). */
     fun startPolling(wallet: String) {
@@ -102,11 +132,19 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
 
     private fun applyVerify(wallet: String, inv: ActiveInvoice, r: JSONObject) {
         val status = ReceiveModel.statusOf(r) ?: return
+        val declinedAt = if (r.isNull("payerDeclinedAt")) null else r.optString("payerDeclinedAt").takeIf { it.isNotBlank() }
+        if (declinedAt != inv.payerDeclinedAt) Log.i(TAG, "payer decline hint: ${declinedAt ?: "cleared"} status=$status")
         val stored = journal.invoice(wallet, inv.network, inv.id) ?: return
         val receipts = ReceiveModel.toJournalReceipts(r, stored)
         receipts.forEach { journal.upsertReceipt(it) }
         journal.upsertInvoice(stored.copy(status = status))
-        _state.update { s -> s.copy(invoice = s.invoice?.takeIf { it.id == inv.id }?.copy(status = status, receipts = receipts) ?: s.invoice) }
+        _state.update { s -> s.copy(invoice = s.invoice?.takeIf { it.id == inv.id }?.copy(status = status, receipts = receipts, payerDeclinedAt = declinedAt) ?: s.invoice) }
+    }
+
+    /** "Show QR again" after a payer cancel: back to waiting; polling never stopped. */
+    fun dismissPayerCancelled() {
+        Log.i(TAG, "payer cancelled screen dismissed: showing QR again")
+        _state.update { s -> s.copy(invoice = s.invoice?.let { it.copy(declineDismissedAt = it.payerDeclinedAt) }) }
     }
 
     private fun refreshLocalExpiry(inv: ActiveInvoice) {
@@ -115,12 +153,32 @@ class ReceiveViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** One-shot read-only lookup for a finalized receipt missing fee enrichment. Never signs or creates a tx. */
+    suspend fun refreshReceiptIfNeeded(entry: HistoryModel.HistoryEntry): HistoryModel.HistoryEntry? {
+        val rec = entry.primaryReceipt ?: return null
+        if (!ReceiveModel.needsEnrichment(rec)) return null
+        val r = try {
+            PocHttp.post(
+                "${PocHttp.WORKER}/v1/payments/verify",
+                JSONObject().put("invoiceId", entry.invoice.id).put("signature", rec.signature),
+            )
+        } catch (e: Exception) {
+            Log.i(TAG, "receipt refresh skipped: ${e::class.simpleName}")
+            return null
+        }
+        val stored = journal.invoice(entry.invoice.wallet, entry.invoice.network, entry.invoice.id) ?: return null
+        val receipts = ReceiveModel.toJournalReceipts(r, stored)
+        receipts.forEach { journal.upsertReceipt(it) }
+        ReceiveModel.statusOf(r)?.let { st -> journal.upsertInvoice(stored.copy(status = st)) }
+        return HistoryModel.findEntry(journal, stored.wallet, stored.network, stored.direction, stored.id)
+    }
+
     fun stopPolling() { pollJob?.cancel(); pollJob = null }
 
-    /** Local cancel: stop waiting on this device and leave the QR screen. The invoice is not revoked anywhere. */
+    /** Local cancel: stops waiting on this phone and shows the local-cancel confirmation (W1C). Not a revocation. */
     fun cancelLocally() {
         stopPolling()
-        _state.update { it.copy(invoice = null) }
+        _state.update { s -> s.copy(invoice = s.invoice?.copy(cancelledLocally = true)) }
     }
 
     fun newRequest() = _state.update { ReceiveUiState() }

@@ -178,7 +178,23 @@ export async function buildSwapUsdcTx(p: SwapUsdcParams): Promise<BuiltSwapTx> {
   const sa = p.jup.swapInstruction.accounts;
   if (sa[6]?.pubkey !== payerUsdcAta) throw new SwapPolicyError('SWAP_DESTINATION_NOT_PAYER_ATA', sa[6]?.pubkey);
   if (sa[3]?.pubkey !== (await ata(payer, address(p.quote.inputMint)))) throw new SwapPolicyError('SWAP_SOURCE_NOT_PAYER_ATA', sa[3]?.pubkey);
-  return composeSwapTx(p, maxIn);
+  return composeSwapTx(p.quote.inputMint === NATIVE_MINT ? { ...p, jup: await freshWsolSetup(p) } : p, maxIn);
+}
+
+/**
+ * Native SOL: replace Jupiter's CreateIdempotent of the payer wSOL ATA with plain Create (data [0]). Create fails if the
+ * account already exists, so the cleanup close can never sweep a pre-existing wSOL balance; the whole tx reverts instead.
+ */
+export async function freshWsolSetup(p: SwapUsdcParams): Promise<JupSwapInstructions> {
+  const wsolAta = await ata(address(p.payer), address(NATIVE_MINT));
+  let found = 0;
+  const setupInstructions = (p.jup.setupInstructions ?? []).map((ix) => {
+    if (ix.programId !== ATA_PROGRAM || ix.accounts[1]?.pubkey !== wsolAta) return ix;
+    found++;
+    return { ...ix, data: 'AA==' };
+  });
+  if (found !== 1 || !p.jup.cleanupInstruction) throw new SwapPolicyError('NATIVE_SETUP_NOT_FRESH');
+  return { ...p.jup, setupInstructions };
 }
 
 /** Composition without policy checks. Exported ONLY so fixture generators can build hostile variants. */

@@ -183,7 +183,7 @@ test('T002: production build route rejects diagnostic variant requests on direct
 // ---------------------------------------------------------------------------------------
 // T005: bounded payload, fan-out, request rate, upstream timeouts/retries, sanitized logs
 // ---------------------------------------------------------------------------------------
-import { RateLimiter, LIMITS, httpRpc, httpJupiter } from '../src/api.ts';
+import { RateLimiter, LIMITS, httpRpc, httpJupiter, WALLET_ASSERT_CU_HEADROOM } from '../src/api.ts';
 
 const SECRET_URL = 'https://mainnet.rpc.example/v2/SECRETKEY123?api-key=SECRETKEY123';
 
@@ -498,7 +498,7 @@ test('direct build: own ComputeBudget (limit then price) first, transfer still l
   assert.equal(ixs[ixs.length - 1].program, 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
   const limit = le(ixs[0].data, 1, 4);
   const price = le(ixs[1].data, 1, 8);
-  assert.equal(limit, BigInt(Math.ceil(19995 * 1.15) + 5000)); // simulated units + margin, not the 200k default
+  assert.equal(limit, BigInt(Math.ceil(19995 * 1.15) + 5000 + WALLET_ASSERT_CU_HEADROOM)); // simulated units + margin, not the 200k default
   const fee = (limit * price + 999_999n) / 1_000_000n;
   assert.equal(b.reviewSummary.computeUnitLimit, Number(limit));
   assert.equal(b.reviewSummary.computeUnitPriceMicroLamports, price.toString());
@@ -515,7 +515,7 @@ test('direct build: price follows recent prioritization fees (median), clamped t
   };
   const priceOf = async (d) => le(decodeIxs((await buildDirect(d)).b.transactionBase64)[1].data, 1, 8);
   assert.equal(await priceOf(mk([100_000, 100_000, 100_000, 100_000, 100_000])), 100_000n);
-  const limit = BigInt(Math.ceil(19995 * 1.15) + 5000);
+  const limit = BigInt(Math.ceil(19995 * 1.15) + 5000 + WALLET_ASSERT_CU_HEADROOM);
   const high = await priceOf(mk([900_000_000, 900_000_000, 900_000_000]));
   assert.ok((limit * high) / 1_000_000n <= 5000n, 'fee ceiling holds');
   const low = await priceOf(mk([0, 0, 0, 0]));

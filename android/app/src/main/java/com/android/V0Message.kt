@@ -56,6 +56,41 @@ object V0Message {
         return out.toByteArray()
     }
 
+    /**
+     * Copy of an unsigned v0 [tx] with only the recent blockhash replaced (signature slots zeroed). Every other byte (instructions,
+     * amounts, route, lookup tables) is unchanged, so the reviewed terms stay identical.
+     */
+    fun withBlockhash(tx: ByteArray, blockhash: ByteArray): ByteArray {
+        require(blockhash.size == 32)
+        var i = 0
+        var sigs = 0
+        var shift = 0
+        while (true) {
+            val b = tx[i++].toInt() and 0xFF
+            sigs = sigs or ((b and 0x7F) shl shift)
+            if (b and 0x80 == 0) break
+            shift += 7
+        }
+        val sigStart = i
+        i += 64 * sigs
+        require(tx[i].toInt() and 0xFF == 0x80) { "not a v0 message" }
+        i += 4
+        var keys = 0
+        shift = 0
+        while (true) {
+            val b = tx[i++].toInt() and 0xFF
+            keys = keys or ((b and 0x7F) shl shift)
+            if (b and 0x80 == 0) break
+            shift += 7
+        }
+        i += 32 * keys
+        require(i + 32 <= tx.size)
+        return tx.copyOf().also {
+            it.fill(0, sigStart, sigStart + 64 * sigs)
+            blockhash.copyInto(it, i)
+        }
+    }
+
     data class Parsed(val signatures: List<ByteArray>, val message: ByteArray)
 
     fun parseTransaction(tx: ByteArray): Parsed {

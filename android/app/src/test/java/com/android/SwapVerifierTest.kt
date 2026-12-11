@@ -23,6 +23,40 @@ class SwapVerifierTest {
     private val swapExpected get() = SwapVerifier.SwapExpected(fx.getString("inputMint"), fx.getString("maxIn").toLong())
 
     @Test
+    fun routeFingerprintIgnoresJupiterAuthorityChoiceButNotPools() {
+        val usdt = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+        val usdc = fx.getString("mint")
+        val disc = byteArrayOf(0xb0.toByte(), 0xd1.toByte(), 0x69, 0xa8.toByte(), 0x9a.toByte(), 0x7d, 0x45, 0x3e)
+        fun auth(id: Int) = PaymentVerifier.base58Encode(PaymentVerifier.programAddress(listOf("authority".encodeToByteArray(), byteArrayOf(id.toByte())), SolanaPay.base58Decode(SwapVerifier.JUPITER_V6)!!))
+        fun data(id: Int, plan: Int, out: Int) = disc + byteArrayOf(id.toByte(), plan.toByte(), 7, 7) + ByteArray(19) { out.toByte() }
+        fun accts(id: Int, pool: String, src: String = PaymentVerifier.associatedTokenAddress(auth(id), usdt)): List<String> {
+            val a = auth(id)
+            val dst = PaymentVerifier.associatedTokenAddress(a, usdc)
+            return listOf("tok", a, "payer", "src", src, dst, "dst", usdt, usdc, "fee", "t22", "ev", "jup", pool, src, dst)
+        }
+        fun fp(id: Int, plan: Int, out: Int, pool: String, src: String? = null) =
+            SwapVerifier.routeFingerprint(data(id, plan, out), if (src == null) accts(id, pool) else accts(id, pool, src), usdt, usdc)
+        val a = fp(0, 1, 5, "poolX")
+        assertEquals("Jupiter authority choice only", a, fp(3, 1, 5, "poolX"))
+        assertEquals("amount tail ignored", a, fp(0, 1, 9, "poolX"))
+        assertTrue("different pool", a != fp(0, 1, 5, "poolY"))
+        assertTrue("different plan", a != fp(0, 2, 5, "poolX"))
+        assertTrue("non-derived authority account stays strict", a != fp(3, 1, 5, "poolX", src = "someoneElse"))
+    }
+
+    @Test
+    fun realJupiterTxUsesDerivedSharedAuthority() {
+        // Proves the seed assumption ("authority" + id under the Jupiter program) on a REAL Jupiter V1 transaction.
+        val c = fx.getJSONArray("valid").getJSONObject(0)
+        val res = SwapVerifier.resolve(msg(c), alts, b58)
+        val sw = res.d.instructions.first { res.keys[it.programIdIndex] == SwapVerifier.JUPITER_V6 }
+        val sa = sw.accountIndexes.map { res.keys[it] }
+        val raw = SwapVerifier.routeFingerprint(sw.data, sa)
+        val normalized = SwapVerifier.routeFingerprint(sw.data, sa, fx.getString("inputMint"), fx.getString("mint"))
+        assertTrue("authority was recognised and normalized", raw != normalized)
+    }
+
+    @Test
     fun validSwapCasesPass() {
         val cases = fx.getJSONArray("valid")
         for (i in 0 until cases.length()) {
@@ -69,8 +103,11 @@ class SwapVerifierTest {
         val tables = lh.getJSONObject("lookupTables").let { o -> o.keys().asSequence().associateWith { k -> o.getJSONArray(k).let { a -> List(a.length()) { a.getString(it) } } } }
         val m = V0Message.parseTransaction(Base64.getDecoder().decode(lh.getString("signedTx"))).message
         val e = PaymentVerifier.Expected(lh.getString("payer"), lh.getString("recipient"), lh.getString("mint"), 6, lh.getString("amountAtomic").toLong(), lh.getString("reference"), null)
-        val s = SwapVerifier.verify(m, e, SwapVerifier.SwapExpected(lh.getString("inputMint"), lh.getString("maxIn").toLong()), tables, b58)
-        assertEquals(100_000L, s.swapOutAtomic)
+        // Lighthouse tail is accepted (checked first); this captured tx then fails only on the fresh-wSOL rule (T053), because
+        // it was built with CreateIdempotent, which could let cleanup close a pre-existing wSOL account.
+        try { SwapVerifier.verify(m, e, SwapVerifier.SwapExpected(lh.getString("inputMint"), lh.getString("maxIn").toLong()), tables, b58); fail("accepted") } catch (x: PaymentVerifier.VerificationException) {
+            assertEquals("SETUP_POLICY", x.code); assertTrue(x.message.orEmpty().contains("fresh"))
+        }
         // Same tx, but expecting another payer: Lighthouse accounts no longer payer-owned -> rejected.
         val other = e.copy(payer = fx.getString("recipient"))
         try { SwapVerifier.verify(m, other, SwapVerifier.SwapExpected(lh.getString("inputMint"), lh.getString("maxIn").toLong()), tables, b58); fail("accepted") } catch (x: PaymentVerifier.VerificationException) { assertTrue(x.code, x.code == "LIGHTHOUSE_POLICY" || x.code == "PAYER_MISMATCH") }

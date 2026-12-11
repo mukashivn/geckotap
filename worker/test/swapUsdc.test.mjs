@@ -54,6 +54,16 @@ test('real fixture composes: our CB first, Jupiter CB dropped, transfer last wit
   assert.equal(last.accountIndices.at(-1), refIdx);
 });
 
+test('native SOL: payer wSOL account is created fresh (non-idempotent) so cleanup cannot close an existing one', async () => {
+  const b = await buildSwapUsdcTx(params());
+  const { msg } = decode(b.transactionBase64);
+  const prog = (ix) => msg.staticAccounts[ix.programAddressIndex];
+  const ataIxs = msg.instructions.filter((ix) => prog(ix) === 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+  assert.deepEqual(ataIxs.map((ix) => Array.from(ix.data)), [[0]]);
+  await refused({ jup: { ...fx.jup, cleanupInstruction: null } }, 'NATIVE_SETUP_NOT_FRESH');
+  await refused({ jup: { ...fx.jup, setupInstructions: fx.jup.setupInstructions.filter((ix) => ix.programId !== 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL') } }, 'NATIVE_SETUP_NOT_FRESH');
+});
+
 test('merchant ATA missing: CreateATAIdempotent inserted before memo+transfer', async () => {
   const b = await buildSwapUsdcTx(params({ createMerchantAta: true, memo: null }));
   const { msg } = decode(b.transactionBase64);

@@ -268,6 +268,36 @@ class PaymentCoordinatorTest {
     }
 
     @Test
+    fun verifiedSwapCannotBroadcastIfQuoteExpiredDuringFinalHeightCheck() = runBlocking {
+        val (build, req, payer) = swapCase(0)
+        val rpc = FakeRpc().apply { accountsResult = altAccounts(); simulation = { okSim(req, 0L) } }
+        val coordinator = PaymentCoordinator(rpc, FakeClock())
+        val v = coordinator.verify(build, req, payer, swapExpected())
+        val signed = coordinator.sign(v, FakeWallet { signWith(it) }, checkNotNull(v.maxInAtomic))
+        var quoteValid = true
+        rpc.height = { quoteValid = false; 100L }
+        try {
+            coordinator.send(signed, v.lastValidBlockHeight, canBroadcast = { quoteValid })
+            fail("broadcast an expired quote")
+        } catch (_: QuoteExpiredBeforeBroadcastException) { /* not sent */ }
+        assertEquals(0, rpc.sendCalls)
+    }
+
+    @Test
+    fun quoteExpiryAfterFirstSendDoesNotIssueAnotherSend() = runBlocking {
+        val clock = FakeClock()
+        val rpc = FakeRpc().apply { sendResult = { throw RpcException("BlockhashNotFound") } }
+        val signed = SignedPayment(ByteArray(10), "fixture", 0, emptyList(), 0)
+        try {
+            PaymentCoordinator(rpc, clock).send(signed, 150L, canBroadcast = { clock.nowMs() < 2_000L })
+            fail("retry continued after expiry")
+        } catch (e: RpcException) {
+            assertTrue(e.message.orEmpty().contains("check signature only"))
+        }
+        assertEquals(1, rpc.sendCalls)
+    }
+
+    @Test
     fun sendRetriesBlockhashLagOnlyWhileValidAndKeepsSameBytes() = runBlocking {
         val clock = FakeClock()
         val sig = b58(ByteArray(64) { 7 })

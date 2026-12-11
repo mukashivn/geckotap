@@ -186,6 +186,9 @@ object PaymentVerifier {
         return base58Encode(findProgramAddress(listOf(b58(owner), b58(TOKEN_PROGRAM), b58(mint)), b58(ATA_PROGRAM)))
     }
 
+    /** PDA (first valid bump) for [seeds] under [program]. */
+    internal fun programAddress(seeds: List<ByteArray>, program: ByteArray): ByteArray = findProgramAddress(seeds, program)
+
     private fun findProgramAddress(seeds: List<ByteArray>, program: ByteArray): ByteArray {
         for (bump in 255 downTo 0) {
             val md = MessageDigest.getInstance("SHA-256")

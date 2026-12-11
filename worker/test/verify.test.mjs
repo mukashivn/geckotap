@@ -69,3 +69,22 @@ test('merchant ATA created in same tx: missing pre balance counts as 0', () => {
   tx.meta.postTokenBalances.find((b) => b.accountIndex === idx).uiTokenAmount.amount = '100000';
   assert.equal(verifyPaymentTx(tx, terms).ok, true);
 });
+
+test('T027 receipt enrichment extracts actual payer, debit and chain fee, null when unknown', () => {
+  const r = verifyPaymentTx(fx.tx, terms);
+  assert.equal(r.ok, true);
+  assert.equal(r.payer, 'G34J3XHNpqZ2LFckMK4KTbSkguYVRf9rGoCDz27ynB2y');
+  assert.equal(r.feeLamports, 80000);
+  assert.equal(r.debitMint, fx.invoice.mint);
+  assert.equal(r.debitAtomic, 100000n);
+
+  // Missing fee and payer pre-balance must stay null, never invented.
+  const txUnknown = clone();
+  delete txUnknown.meta.fee;
+  txUnknown.meta.preTokenBalances = txUnknown.meta.preTokenBalances.filter((b) => b.owner !== r.payer);
+  const r2 = verifyPaymentTx(txUnknown, terms);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.feeLamports, null);
+  assert.equal(r2.debitAtomic, null);
+  assert.equal(r2.debitMint, null);
+});

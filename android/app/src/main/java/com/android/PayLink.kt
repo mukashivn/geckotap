@@ -9,6 +9,28 @@ object PayLink {
 
     enum class Source { PASTE, CAMERA, INTENT }
 
+    /** Maps link and resolve failures to designed bottom sheets (W25–W2A). */
+    enum class ErrorSheetKind { UNSUPPORTED_QR, WRONG_NETWORK, EXPIRED, NO_LONGER_OPEN, OFFLINE, TERMS_MISMATCH }
+
+    data class LinkError(
+        val kind: ErrorSheetKind,
+        val code: String,
+        val message: String,
+        val rawInput: String? = null,
+    )
+
+    fun classifyError(code: String, message: String, rawInput: String? = null): LinkError {
+        val kind = when (code) {
+            "WRONG_NETWORK" -> ErrorSheetKind.WRONG_NETWORK
+            "INVOICE_EXPIRED", "EXPIRED" -> ErrorSheetKind.EXPIRED
+            "INVOICE_NOT_OPEN", "NO_LONGER_OPEN" -> ErrorSheetKind.NO_LONGER_OPEN
+            "OFFLINE" -> ErrorSheetKind.OFFLINE
+            "TERMS_MISMATCH" -> ErrorSheetKind.TERMS_MISMATCH
+            else -> ErrorSheetKind.UNSUPPORTED_QR
+        }
+        return LinkError(kind, code, message, rawInput)
+    }
+
     /** Single entry for every input source: same strict validation, no source-specific leniency. */
     @Suppress("UNUSED_PARAMETER")
     fun fromInput(source: Source, text: String?, network: Network): Result = parse(text.orEmpty(), network)
@@ -43,7 +65,7 @@ object PayLink {
         "WRONG_NETWORK" -> {
             val current = if (network == Network.MAINNET) "Mainnet" else "Devnet"
             val other = if (network == Network.MAINNET) "Devnet" else "Mainnet"
-            "This payment is for $other, but GeckoTap is set to $current. Switch the network, then scan again."
+            "This payment is for $other, but GeckoTap is set to $current. Switch the network in Settings, then scan again."
         }
         "MISSING_REFERENCE", "BAD_REFERENCE", "MULTIPLE_REFERENCES" -> "This link has no valid payment reference."
         "DUPLICATE_PARAM", "UNKNOWN_PARAM", "BAD_ENCODING" -> "This link is malformed."

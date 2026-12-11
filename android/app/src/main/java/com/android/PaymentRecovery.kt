@@ -44,20 +44,30 @@ object PaymentRecovery {
      * Lookup errors are retried; running out of tries is UNKNOWN (never "failed"). EXPIRED is only concluded after one more
      * status lookup past the last valid block height, so a payment that landed in the last block is not reported as lost.
      */
-    suspend fun awaitLanding(lookup: ChainLookup, clock: Clock, signature: String, lastValidBlockHeight: Long?, tries: Int = LOOKUP_TRIES): Landing {
+    suspend fun awaitLanding(
+        lookup: ChainLookup, clock: Clock, signature: String, lastValidBlockHeight: Long?, tries: Int = LOOKUP_TRIES,
+        rebroadcast: (suspend () -> Unit)? = null,
+    ): Landing {
         repeat(tries) { poll ->
             try {
                 val st = lookup.status(signature)
                 if (st != null) {
                     if (st.failed) return Landing.FAILED_ONCHAIN
                     if (st.confirmation == "confirmed" || st.confirmation == "finalized") return Landing.LANDED
-                } else if (lastValidBlockHeight != null && lookup.blockHeight() > lastValidBlockHeight) {
-                    val last = lookup.status(signature)
-                    return when {
-                        last == null -> Landing.EXPIRED
-                        last.failed -> Landing.FAILED_ONCHAIN
-                        last.confirmation == "confirmed" || last.confirmation == "finalized" -> Landing.LANDED
-                        else -> Landing.UNKNOWN
+                } else if (lastValidBlockHeight != null) {
+                    val h = lookup.blockHeight()
+                    if (h <= lastValidBlockHeight) {
+                        // Not seen yet and still valid: re-broadcast the SAME signed bytes (same signature, so it can land at most once).
+                        // RPC nodes drop transactions under load; this is how wallets keep a valid transaction alive. Never re-signed.
+                        if (rebroadcast != null) try { rebroadcast() } catch (e: CancellationException) { throw e } catch (e: Exception) { /* lookup decides */ }
+                    } else {
+                        val last = lookup.status(signature)
+                        return when {
+                            last == null -> Landing.EXPIRED
+                            last.failed -> Landing.FAILED_ONCHAIN
+                            last.confirmation == "confirmed" || last.confirmation == "finalized" -> Landing.LANDED
+                            else -> Landing.UNKNOWN
+                        }
                     }
                 }
             } catch (e: CancellationException) {

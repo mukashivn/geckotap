@@ -1,6 +1,21 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
+}
+
+val demoSwapRequested = providers.gradleProperty("geckotapDemoSwap").map { it == "true" }.orElse(false)
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("geckotap.test.demoSwap", demoSwapRequested.get().toString())
+}
+
+// Release signing secrets live only in the git-ignored android/release-signing.properties
+// (storeFile, storePassword, keyAlias, keyPassword). Absent file => release stays unsigned.
+val releaseSigningProps = Properties().apply {
+    val f = rootProject.file("release-signing.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -19,10 +34,29 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (releaseSigningProps.containsKey("storeFile")) {
+            create("release") {
+                storeFile = rootProject.file(releaseSigningProps.getProperty("storeFile"))
+                storePassword = releaseSigningProps.getProperty("storePassword")
+                keyAlias = releaseSigningProps.getProperty("keyAlias")
+                keyPassword = releaseSigningProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            buildConfigField("String", "WORKER_URL", "\"http://127.0.0.1:8787\"")
+            buildConfigField("boolean", "LIVE_SWAP_ENABLED", demoSwapRequested.get().toString())
+        }
         // FR-026 / T001: no provider credential is injected into any build type. The phone talks to the
         // public, credential-free Solana RPC; provider keys stay in Worker secrets only.
         release {
+            buildConfigField("String", "WORKER_URL", "\"https://geckotap-worker.bee-dev.workers.dev\"")
+            // Owner decision 2026-12-11: swap on in release. Worker caps mainnet invoices (MAX_MAINNET_AMOUNT_ATOMIC, default 1 USDC).
+            buildConfigField("boolean", "LIVE_SWAP_ENABLED", "true")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

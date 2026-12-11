@@ -18,6 +18,8 @@ export interface Invoice {
   expiresAt: number;
   status: InvoiceStatus;
   origin?: InvoiceOrigin;
+  /** Payer said they stopped before sending (ms). Hint only: never changes status, never blocks a later payment. */
+  payerDeclinedAt?: number | null;
 }
 
 export interface Attempt {
@@ -45,6 +47,10 @@ export interface Receipt {
   /** Chain returned no block time: timeliness unproven, needs reconciliation, never auto-credited. */
   timingUnknown: boolean;
   verifiedAt: number;
+  payer?: string | null;
+  debitAtomic?: bigint | null;
+  debitMint?: string | null;
+  chainFeeLamports?: number | null;
 }
 
 export type RecordOutcome =
@@ -63,6 +69,8 @@ export interface Store {
   listReceipts(invoiceId: string): Promise<Receipt[]>;
   /** Conditional transition; returns true if the row changed. */
   setInvoiceStatus(id: string, from: InvoiceStatus[], to: InvoiceStatus): Promise<boolean>;
+  /** Set (ms) or clear (null) the payer-cancel hint on an OPEN invoice. False when not OPEN or missing. */
+  setPayerDeclined(id: string, at: number | null): Promise<boolean>;
 }
 
 export class DuplicateReference extends Error {}
@@ -88,7 +96,15 @@ export class MemoryStore implements Store {
   receipts: Receipt[] = [];
   async recordReceipt(r: Omit<Receipt, 'duplicate'>): Promise<RecordOutcome> {
     const ex = this.receipts.find((x) => x.network === r.network && x.signature === r.signature);
-    if (ex) return { kind: ex.invoiceId === r.invoiceId ? 'existing' : 'signature_used_elsewhere', receipt: { ...ex } };
+    if (ex) {
+      if (ex.invoiceId === r.invoiceId) {
+        if (ex.payer == null && r.payer != null) ex.payer = r.payer;
+        if (ex.debitAtomic == null && r.debitAtomic != null) ex.debitAtomic = r.debitAtomic;
+        if (ex.debitMint == null && r.debitMint != null) ex.debitMint = r.debitMint;
+        if (ex.chainFeeLamports == null && r.chainFeeLamports != null) ex.chainFeeLamports = r.chainFeeLamports;
+      }
+      return { kind: ex.invoiceId === r.invoiceId ? 'existing' : 'signature_used_elsewhere', receipt: { ...ex } };
+    }
     const duplicate = this.receipts.some((x) => x.invoiceId === r.invoiceId && !x.duplicate);
     const rec = { ...r, duplicate };
     this.receipts.push(rec);
@@ -107,6 +123,12 @@ export class MemoryStore implements Store {
     v.status = to;
     return true;
   }
+  async setPayerDeclined(id: string, at: number | null) {
+    const v = this.invoices.get(id);
+    if (!v || v.status !== 'OPEN') return false;
+    v.payerDeclinedAt = at;
+    return true;
+  }
 }
 
 // Minimal D1 surface we use (avoids depending on @cloudflare/workers-types).
@@ -117,6 +139,7 @@ interface InvoiceRow {
   id: string; network: Network; reference: string; recipient: string; mint: string; amount_atomic: string;
   label: string | null; memo: string | null; created_at: number; expires_at: number; status: InvoiceStatus;
   origin?: InvoiceOrigin | null;
+  payer_declined_at?: number | null;
 }
 
 export class D1Store implements Store {
@@ -146,14 +169,38 @@ export class D1Store implements Store {
   async recordReceipt(r: Omit<Receipt, 'duplicate'>): Promise<RecordOutcome> {
     // Single statement => atomic in D1/SQLite: duplicate flag computed in the same write.
     const res = await this.db.prepare(
-      `INSERT INTO receipts (network, signature, invoice_id, slot, amount_atomic, recipient, commitment, duplicate, late, timing_unknown, verified_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COUNT(*) > 0 FROM receipts WHERE invoice_id = ? AND duplicate = 0), ?, ?, ?)
+      `INSERT INTO receipts (network, signature, invoice_id, slot, amount_atomic, recipient, commitment, duplicate, late, timing_unknown, verified_at, payer, debit_atomic, debit_mint, chain_fee_lamports)
+       VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COUNT(*) > 0 FROM receipts WHERE invoice_id = ? AND duplicate = 0), ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (network, signature) DO NOTHING`,
-    ).bind(r.network, r.signature, r.invoiceId, r.slot, r.amountAtomic.toString(), r.recipient, r.commitment, r.invoiceId, r.late ? 1 : 0, r.timingUnknown ? 1 : 0, r.verifiedAt).run();
-    const row = await this.db.prepare('SELECT * FROM receipts WHERE network = ? AND signature = ?').bind(r.network, r.signature).first<ReceiptRow>();
-    const receipt = rowToReceipt(row!);
-    if ((res.meta?.changes ?? 0) === 1) return { kind: 'inserted', receipt };
-    return { kind: receipt.invoiceId === r.invoiceId ? 'existing' : 'signature_used_elsewhere', receipt };
+    ).bind(
+      r.network, r.signature, r.invoiceId, r.slot, r.amountAtomic.toString(), r.recipient, r.commitment, r.invoiceId,
+      r.late ? 1 : 0, r.timingUnknown ? 1 : 0, r.verifiedAt,
+      r.payer ?? null, r.debitAtomic != null ? r.debitAtomic.toString() : null, r.debitMint ?? null, r.chainFeeLamports ?? null,
+    ).run();
+    let row = await this.db.prepare('SELECT * FROM receipts WHERE network = ? AND signature = ?').bind(r.network, r.signature).first<ReceiptRow>();
+    if ((res.meta?.changes ?? 0) === 1) return { kind: 'inserted', receipt: rowToReceipt(row!) };
+    if (row!.invoice_id !== r.invoiceId) return { kind: 'signature_used_elsewhere', receipt: rowToReceipt(row!) };
+    // Backfill enrichment columns when previously verified without migration 0004 data; never overwrite non-null values.
+    const needsBackfill =
+      (row!.payer == null && r.payer != null) ||
+      (row!.debit_atomic == null && r.debitAtomic != null) ||
+      (row!.debit_mint == null && r.debitMint != null) ||
+      (row!.chain_fee_lamports == null && r.chainFeeLamports != null);
+    if (needsBackfill) {
+      await this.db.prepare(
+        `UPDATE receipts
+         SET payer = COALESCE(payer, ?),
+             debit_atomic = COALESCE(debit_atomic, ?),
+             debit_mint = COALESCE(debit_mint, ?),
+             chain_fee_lamports = COALESCE(chain_fee_lamports, ?)
+         WHERE network = ? AND signature = ? AND invoice_id = ?`,
+      ).bind(
+        r.payer ?? null, r.debitAtomic != null ? r.debitAtomic.toString() : null, r.debitMint ?? null, r.chainFeeLamports ?? null,
+        r.network, r.signature, r.invoiceId,
+      ).run();
+      row = await this.db.prepare('SELECT * FROM receipts WHERE network = ? AND signature = ?').bind(r.network, r.signature).first<ReceiptRow>();
+    }
+    return { kind: 'existing', receipt: rowToReceipt(row!) };
   }
   async upgradeReceiptCommitment(network: Network, signature: string) {
     await this.db.prepare("UPDATE receipts SET commitment = 'finalized' WHERE network = ? AND signature = ? AND commitment = 'confirmed'").bind(network, signature).run();
@@ -166,17 +213,23 @@ export class D1Store implements Store {
     const res = await this.db.prepare(`UPDATE invoices SET status = ? WHERE id = ? AND status IN (${from.map(() => '?').join(', ')})`).bind(to, id, ...from).run();
     return (res.meta?.changes ?? 0) === 1;
   }
+  async setPayerDeclined(id: string, at: number | null) {
+    const res = await this.db.prepare("UPDATE invoices SET payer_declined_at = ? WHERE id = ? AND status = 'OPEN'").bind(at, id).run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
 }
 
 interface ReceiptRow {
   network: Network; signature: string; invoice_id: string; slot: number; amount_atomic: string; recipient: string;
   commitment: 'confirmed' | 'finalized'; duplicate: number; late: number; timing_unknown?: number; verified_at: number;
+  payer?: string | null; debit_atomic?: string | null; debit_mint?: string | null; chain_fee_lamports?: number | null;
 }
 
 function rowToReceipt(r: ReceiptRow): Receipt {
   return {
     network: r.network, signature: r.signature, invoiceId: r.invoice_id, slot: r.slot, amountAtomic: BigInt(r.amount_atomic),
     recipient: r.recipient, commitment: r.commitment, duplicate: r.duplicate === 1, late: r.late === 1, timingUnknown: r.timing_unknown === 1, verifiedAt: r.verified_at,
+    payer: r.payer ?? null, debitAtomic: r.debit_atomic != null ? BigInt(r.debit_atomic) : null, debitMint: r.debit_mint ?? null, chainFeeLamports: r.chain_fee_lamports ?? null,
   };
 }
 
@@ -186,5 +239,6 @@ function rowToInvoice(r: InvoiceRow | null): Invoice | null {
     id: r.id, network: r.network, reference: r.reference, recipient: r.recipient, mint: r.mint,
     amountAtomic: BigInt(r.amount_atomic), label: r.label, memo: r.memo,
     createdAt: r.created_at, expiresAt: r.expires_at, status: r.status, origin: r.origin ?? 'native',
+    payerDeclinedAt: r.payer_declined_at ?? null,
   };
 }
