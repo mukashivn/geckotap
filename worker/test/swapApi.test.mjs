@@ -126,8 +126,8 @@ test('swap build refuses: devnet, disabled, unknown input, sim fail, wrong simul
   for (const dd of [d]) assert.equal(dd.store.attempts.size, 0);
 });
 
-test('mainnet invoice cap (Phase 0): above 1 USDC refused', async () => {
-  const d = deps();
+test('optional mainnet invoice cap (MAX_MAINNET_AMOUNT_ATOMIC): above the cap refused', async () => {
+  const d = deps({ maxMainnetAmountAtomic: 1_000_000n });
   const r = await route(post('/v1/invoices', { network: 'mainnet', recipient: fx.recipient, amountAtomic: '1000001' }), d);
   assert.equal((await r.json()).code, 'AMOUNT_LIMIT');
   assert.equal((await invoice(d, { amountAtomic: '1000000' })).mint, USDC);

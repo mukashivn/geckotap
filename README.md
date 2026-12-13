@@ -8,8 +8,9 @@ Submission for the **Long Tail: Seeker Mobile Apps with Coingecko Data** track (
 
 | | |
 |---|---|
-| Installable APK | [GitHub release `v1.0`](https://github.com/mukashivn/geckotap/releases/tag/v1.0) (`geckotap-v1.0.apk`, signed, SHA-256 in the release notes) |
+| Installable APK | [GitHub release `v1.1`](https://github.com/mukashivn/geckotap/releases/tag/v1.1) (`geckotap-v1.1.apk`, signed, SHA-256 in the release notes). Earlier: [`v1.0`](https://github.com/mukashivn/geckotap/releases/tag/v1.0) |
 | Demo video (98 s) | https://youtube.com/shorts/FZ6LSlw5SVc |
+| Demo v1.1, local currency (63 s) | https://youtu.be/4GamueLbg0w: merchant charges 0.10 EUR, customer pays USDC, Solana mainnet ([mp4 in repo](docs/media/geckotap-fiat-eur-demo.mp4)) |
 | Live backend | `https://geckotap-worker.bee-dev.workers.dev` (Cloudflare Worker, Solana mainnet + devnet) |
 | App identity (wallet verification) | `https://geckotap-id.bee-dev.workers.dev/.well-known/assetlinks.json` |
 | Licence | MIT |
@@ -18,20 +19,30 @@ Submission for the **Long Tail: Seeker Mobile Apps with Coingecko Data** track (
 
 | Requirement | Where |
 |---|---|
-| Live project | Installable APK (release `v1.0`) talking to the live Worker above |
+| Live project | Installable APK (release `v1.1`) talking to the live Worker above |
 | Public GitHub repo | this repository |
-| Demo video, up to 3 min | https://youtube.com/shorts/FZ6LSlw5SVc (98 s, wallet connect and sign on mainnet) |
+| Demo video, up to 3 min | https://youtu.be/4GamueLbg0w (63 s, v1.1 local currency, mainnet) and https://youtube.com/shorts/FZ6LSlw5SVc (98 s, v1.0 wallet connect and sign on mainnet) |
 | How CoinGecko is used | [How Coingecko API is used](#how-coingecko-api-is-used) |
 | How Solana is used | [How Solana Mobile is used](#how-solana-mobile-is-used) |
 | Run it from the README | [Run it (judges)](#run-it-judges) |
 | Setup and `.env.example` | [Build from source](#build-from-source), [`.env.example`](.env.example) |
 | Built during the event | [Built during the hackathon](#built-during-the-hackathon) |
 
+## Demo: charge in EUR, get paid in USDC
+
+![Merchant (left) charges 0.10 EUR, customer (right) pays USDC with Phantom, real time on Solana mainnet](docs/media/demo-eur.gif)
+
+Real time, no cuts. Left: merchant enters 0.10 EUR, GeckoTap converts it with the CoinGecko USDC rate to an invoice for 0.107839 USDC. Right: customer scans, pays USDC with Phantom. Both screens show paid within seconds. Transaction: [`4HLv2UR5…P99wCm` on Solscan](https://solscan.io/tx/4HLv2UR5K7FxEMMHBvtR9s4EA3mp5zxiqiGFHHA6tyyd6Z1gnX876YLSiLsj5XrDn8ojQzs9fjEq45ioSLP99wCm). Full video: https://youtu.be/4GamueLbg0w
+
 ## Screenshots
 
-| Merchant invoice QR | Pay options (CoinGecko data) | Pay screen | Wallet |
-|---|---|---|---|
-| ![Merchant invoice QR](docs/screenshots/merchant-invoice-qr.png) | ![Pay options with CoinGecko attribution](docs/screenshots/pay-options-coingecko.png) | ![Pay screen](docs/screenshots/pay-devnet.png) | ![Wallet](docs/screenshots/wallet-connected.png) |
+| Receive in local currency | Invoice QR (EUR + USDC) | History | Settings | Wallet |
+|---|---|---|---|---|
+| ![Receive keypad in EUR with live CoinGecko rate](docs/screenshots/receive-eur-keypad.jpg) | ![Invoice QR showing 2.00 EUR and 2.15668 USDC](docs/screenshots/invoice-eur-qr.jpg) | ![History with fiat values](docs/screenshots/history-fiat.jpg) | ![Settings with local currency](docs/screenshots/settings-local-currency.jpg) | ![Wallet balances on mainnet](docs/screenshots/wallet-mainnet.jpg) |
+
+| Pay options (CoinGecko data) | Pay screen |
+|---|---|
+| ![Pay options with CoinGecko attribution](docs/screenshots/pay-options-coingecko.png) | ![Pay screen](docs/screenshots/pay-devnet.png) |
 
 ## The problem
 
@@ -41,7 +52,7 @@ Would someone use it next week? A seller who takes USDC and a buyer who does not
 
 ## What it does
 
-- **Merchant (Receive):** enter an amount (0.01 to 20 USDC), get a Solana Pay QR with a unique reference, 10 minute expiry by default. The screen updates live: waiting, confirming, paid. An invoice is marked paid only after the Worker verifies the chain (recipient, mint, exact amount, reference). A payer who taps Cancel shows "Payer cancelled" on the merchant screen.
+- **Merchant (Receive):** enter the amount in your local currency (VND, USD, EUR, SGD, THB, IDR, PHP, JPY, KRW, INR; the first run follows the device region) or in USDC, with a `<currency> | USDC` switch. A fiat amount is converted with the live CoinGecko USDC rate and the invoice stores both, so merchant and customer see the same "0.10 EUR = 0.107839 USDC". A USDC amount shows an approximate local value marked "≈". Minimum 0.01 USDC, get a Solana Pay QR with a unique reference, 10 minute expiry by default. The screen updates live: waiting, confirming, paid. An invoice is marked paid only after the Worker verifies the chain (recipient, mint, exact amount, reference). A payer who taps Cancel shows "Payer cancelled" on the merchant screen.
 - **Customer (Pay):** scan the QR with the camera, open a `solana:` link, or paste it. Options are USDC direct, or swap from SOL, USDT, JUP, BONK (Jupiter ExactOut). Ranked by estimated effective cost, with "Lowest est. cost" only when every cost is known.
 - **Review before signing:** merchant receives (exact), maximum the customer can be debited, network fee, route. The app rebuilds the transaction fresh and refuses to sign if recipient, merchant credit, fee or maximum debit changed.
 - **Failure handling:** wallet rejected, quote expired, insufficient balance, RPC dropped a transaction, status unknown. When the status is unknown the app says "do not pay again", keeps checking, and rebroadcasts the identical signed bytes (same signature, cannot double pay).
@@ -58,7 +69,8 @@ Fields used per token: price (USD), market cap, 24h volume, 24h price change, po
 - **Warnings shown on the option:** `Thin liquidity` (reserve under \$100k), `High 24h volatility`, `Off $1.00 peg` (stablecoin more than 1% off), stale last trade, stale market data, price unknown. Warnings do not block, they inform.
 - **Fee display:** SOL price turns the network fee and account rent into USD.
 - **Freshness:** responses are cached for 30 s. If CoinGecko fails, the app shows the last good data marked "stale" with its real observed time, or says the data is unavailable. It never invents a price.
-- **Attribution:** "Price data by CoinGecko" with link, shown on the Pay screen next to the options (with "Updated … ago") and in Settings.
+- **Local currency pricing (v1.1):** the Worker calls `GET /simple/price?ids=usd-coin&vs_currencies=<fiat list>&include_last_updated_at=true&precision=full` ([`worker/src/fiat.ts`](worker/src/fiat.ts)) to convert a fiat amount to USDC when the invoice is created. The rate and its CoinGecko timestamp are stored on the invoice, so the value never drifts between the two phones. Conversion uses integer math only. If the rate is missing, older than 5 minutes, or CoinGecko's own update time is older than 15 minutes, a fiat invoice is refused rather than priced with a guess.
+- **Attribution:** "Price data by CoinGecko" with link, shown on the Pay screen next to the options (with "Updated … ago"), under the Receive rate line, on the invoice and in Settings.
 - **API key never ships in the app.** The phone talks to the Worker only. The key is a Worker secret. Both APKs are scanned for it (see [Security](#security)).
 
 Boundary, stated plainly: CoinGecko prices are estimates. The amount actually debited comes from the Jupiter quote and is capped on-chain by the signed transaction (`maxIn`). CoinGecko ranks and warns, the transaction guarantees.
@@ -76,13 +88,13 @@ Boundary, stated plainly: CoinGecko prices are estimates. The amount actually de
 
 ## Run it (judges)
 
-1. Download `geckotap-v1.0.apk` from the [release](https://github.com/mukashivn/geckotap/releases/tag/v1.0) and install it (allow unknown sources). Android 8.0 (API 26) or newer.
+1. Download `geckotap-v1.1.apk` from the [release](https://github.com/mukashivn/geckotap/releases/tag/v1.1) and install it (allow unknown sources). Android 8.0 (API 26) or newer.
 2. Open GeckoTap, finish onboarding, choose **Connect wallet**, approve in your wallet (Phantom, or a Seeker wallet).
-3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet invoices are capped at 1 USDC. For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
+3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet invoices are capped at 10 USDC. For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
 4. To pay without a second phone: **Receive** creates an invoice with a QR. Tap **Use a different address** and enter a second wallet address you own (for example another Phantom account), because paying an invoice from the same wallet it pays into is a self-transfer and not a valid test (the merchant balance does not change, so the Worker cannot verify it as paid). Use **Share link** to put the `solana:` payment link somewhere you can copy it, then **Scan > Paste payment link** on the same phone. With two phones, scan the QR with the camera. A `solana:` link opened from another app also opens GeckoTap.
 5. Pick a payment option, check the review, approve in the wallet.
 
-The Worker caps mainnet invoices at **1 USDC**, so a test costs cents.
+The Worker caps mainnet invoices at **10 USDC**, so a test costs cents. Try the local currency: in Receive tap the currency side of the switch, enter for example 0.10 EUR, and compare the EUR and USDC values on both phones.
 
 ## Build from source
 
@@ -94,7 +106,7 @@ Worker (local):
 cd worker
 npm install
 cp .dev.vars.example .dev.vars      # fill in your own keys, see ../.env.example
-npm test                            # 173 tests
+npm test                            # 191 tests
 npm run dev -- --port 8787
 ```
 
@@ -103,7 +115,7 @@ Android (debug build talks to the local Worker through `adb reverse`):
 ```sh
 adb reverse tcp:8787 tcp:8787
 cd android
-./gradlew :app:testDebugUnitTest    # 205 tests
+./gradlew :app:testDebugUnitTest    # 221 tests
 ./gradlew :app:assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
 ```
 
@@ -140,6 +152,6 @@ The whole project was built during the hackathon window: first commit 7 Dec 2026
 
 ## Status and limits
 
-- Mainnet and Devnet both work. Mainnet invoices are capped at 1 USDC on the deployed Worker.
+- Mainnet and Devnet both work. Mainnet invoices are capped at 10 USDC on the deployed Worker.
 - Swap inputs: SOL, USDT, JUP, BONK. Output is always USDC.
-- Not built: push notifications for paid invoices (optional in the plan), fiat currencies other than USD, a dApp Store listing.
+- Not built: push notifications for paid invoices (optional in the plan), fiat pricing over NFC, a dApp Store listing.

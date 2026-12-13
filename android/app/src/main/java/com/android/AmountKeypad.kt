@@ -3,7 +3,7 @@ package com.android
 /** Pure entry rules for the Receive keypad. The result still goes through [ReceiveModel.parseAmountInput] before use. */
 object AmountKeypad {
     const val BACKSPACE = "<"
-    private const val MAX_WHOLE = 3
+    private const val MAX_WHOLE = 7
 
     fun press(current: String, key: String): String = when {
         key == BACKSPACE -> current.dropLast(1)

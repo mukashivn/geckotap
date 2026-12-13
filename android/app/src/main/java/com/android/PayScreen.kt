@@ -302,6 +302,13 @@ private fun PayRequestContent(
                             fontSize = 38.sp,
                             fontWeight = FontWeight.Bold,
                         )
+                        stage.fiat?.let { f ->
+                            Text(
+                                if (f.isPrice) "Merchant price ${FiatPricing.priceText(f)}" else "Value ${FiatPricing.priceText(f)}",
+                                color = GeckoGreen, style = TabularFigureStyle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(FiatPricing.rateText(f), color = TextSecondary, fontSize = 11.sp)
+                        }
                         stage.request.label?.let {
                             Spacer(Modifier.height(4.dp))
                             Text(it, color = TextSecondary, fontSize = 13.sp)

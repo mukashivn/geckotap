@@ -29,4 +29,21 @@ object SettingsModel {
         journal.updatePreferences { it.copy(defaultExpirySeconds = seconds) }
         return journal.preferences()
     }
+
+    /** Feature 002: affects new requests only; open requests keep their fixed USDC amount. */
+    fun updatePricingCurrency(journal: PaymentJournal, c: FiatPricing.Currency): JournalPreferences {
+        journal.updatePreferences { it.copy(pricingCurrency = c.name) }
+        return journal.preferences()
+    }
+
+    fun pricingCurrency(prefs: JournalPreferences, region: String? = java.util.Locale.getDefault().country): FiatPricing.Currency =
+        FiatPricing.Currency.fromCode(prefs.pricingCurrency).takeIf { it.isFiat } ?: FiatPricing.Currency.defaultFor(region)
+
+    fun fiatEntry(prefs: JournalPreferences) = prefs.entryMode == JournalPreferences.ENTRY_FIAT
+
+    /** Remembers the Receive entry mode (FR-003). */
+    fun updateEntryMode(journal: PaymentJournal, fiat: Boolean): JournalPreferences {
+        journal.updatePreferences { it.copy(entryMode = if (fiat) JournalPreferences.ENTRY_FIAT else JournalPreferences.ENTRY_USDC) }
+        return journal.preferences()
+    }
 }

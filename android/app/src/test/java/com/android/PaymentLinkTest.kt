@@ -84,7 +84,7 @@ class PaymentLinkTest {
     @Test
     fun amountOutsideProductRangeIsRejected() {
         assertEquals("AMOUNT_OUT_OF_RANGE", invalid(link("0.009999")).code)
-        assertEquals("AMOUNT_OUT_OF_RANGE", invalid(link("20.000001")).code)
+        assertEquals("AMOUNT_OUT_OF_RANGE", invalid(link("1000000.000001")).code)
         assertTrue(PayLink.parse(link("0.01"), Network.DEVNET) is PayLink.Result.Valid)
         assertTrue(PayLink.parse(link("20"), Network.DEVNET) is PayLink.Result.Valid)
     }

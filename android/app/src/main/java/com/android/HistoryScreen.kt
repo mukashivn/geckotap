@@ -245,7 +245,7 @@ private fun HistoryRowCard(
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
-                        text = HistoryModel.exactUsdcText(entry.invoice.amountAtomic),
+                        text = HistoryModel.exactUsdcText(entry.invoice.amountAtomic) + (entry.invoice.fiat?.let { " · ${FiatPricing.priceText(it)}" } ?: ""),
                         color = TextPrimary,
                         style = TabularFigureStyle,
                         fontSize = 16.sp,

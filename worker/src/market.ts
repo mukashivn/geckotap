@@ -12,6 +12,8 @@ export const STALE_MAX_MS = 5 * 60_000;
 export interface CoinGecko {
   /** Raw `/onchain/simple/networks/solana/token_price/{addresses}` JSON. Throws MarketUpstreamError. */
   tokenPrices(addresses: string[]): Promise<any>;
+  /** Feature 002: raw `/simple/price?ids=usd-coin&vs_currencies=...` JSON. Throws MarketUpstreamError. */
+  fiatPrices?(vsCurrencies: string[]): Promise<any>;
   plan: string;
 }
 
@@ -40,16 +42,14 @@ export function httpCoinGecko(o: HttpCoinGeckoOpts): CoinGecko {
   const sleep = o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const attempts = Math.min(Math.max(o.attempts ?? 2, 1), 1 + LIMITS.maxRetries);
   const timeoutMs = o.timeoutMs ?? LIMITS.coingeckoTimeoutMs;
-  return {
-    plan,
-    async tokenPrices(addresses) {
+  async function getJson(path: string): Promise<any> {
       if (!o.key) throw new MarketUpstreamError('NOT_CONFIGURED');
       let last: MarketUpstreamError = new MarketUpstreamError('HTTP');
       for (let i = 0; i < attempts; i++) {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), timeoutMs);
         try {
-          const r = await f(`${base}/onchain/simple/networks/solana/token_price/${addresses.join(',')}?${QUERY}`, {
+          const r = await f(`${base}${path}`, {
             headers: { [header]: o.key, accept: 'application/json' }, signal: ctl.signal,
           });
           if (r.ok) {
@@ -69,7 +69,11 @@ export function httpCoinGecko(o: HttpCoinGeckoOpts): CoinGecko {
         }
       }
       throw last;
-    },
+  }
+  return {
+    plan,
+    tokenPrices: (addresses) => getJson(`/onchain/simple/networks/solana/token_price/${addresses.join(',')}?${QUERY}`),
+    fiatPrices: (vs) => getJson(`/simple/price?ids=usd-coin&vs_currencies=${vs.map(encodeURIComponent).join(',')}&include_last_updated_at=true&precision=full`),
   };
 }
 

@@ -221,6 +221,10 @@ private fun InvoiceWaitingContent(
                 fontSize = 38.sp,
                 fontWeight = FontWeight.Bold,
             )
+            invoice.fiat?.let { f ->
+                Text(FiatPricing.priceText(f), color = GeckoGreen, style = TabularFigureStyle, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text(FiatPricing.rateText(f), color = TextSecondary, fontSize = 11.sp, textAlign = TextAlign.Center)
+            }
             Spacer(Modifier.height(6.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -397,6 +401,9 @@ private fun InvoiceFinalizedContent(
             Text(formatClockTime(receipt?.verifiedAtMs ?: System.currentTimeMillis()), color = TextSecondary, fontSize = 14.sp)
             Spacer(Modifier.height(20.dp))
             Text("$amountDisplay USDC", color = TextPrimary, style = TabularFigureStyle, fontSize = 38.sp, fontWeight = FontWeight.Bold)
+            invoice.fiat?.let { f ->
+                Text(FiatPricing.priceText(f), color = GeckoGreen, style = TabularFigureStyle, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            }
             Spacer(Modifier.height(24.dp))
 
             Surface(

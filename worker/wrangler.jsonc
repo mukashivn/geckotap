@@ -7,7 +7,8 @@
   "vars": {
     "ALLOWED_NETWORKS": "devnet,mainnet",
     "SWAP_ENABLED": "1",
-    "MAX_AMOUNT_ATOMIC": "100000000"
+    // Mainnet invoice cap in USDC atomic units (10 USDC) so public tests stay cheap. Unset = no cap.
+    "MAX_MAINNET_AMOUNT_ATOMIC": "10000000"
   },
   "d1_databases": [
     {

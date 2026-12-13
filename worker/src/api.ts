@@ -10,6 +10,8 @@ import { encodeTransferRequest, formatAmount, isPubkey, parseTransferRequest, So
 import { DuplicateReference, type Invoice, type Receipt, type Store } from './store.ts';
 import { verifyPaymentTx, type VerifyCode } from './verify.ts';
 import type { MarketService } from './market.ts';
+import { ATTRIBUTION } from './market.ts';
+import { FIAT_CURRENCIES, atomicToFiatMinor, currencyOf, fiatToAtomic, formatMinor, quoteView, type FiatService } from './fiat.ts';
 import { paymentOptions } from './options.ts';
 
 export interface Rpc {
@@ -30,17 +32,20 @@ export interface Deps {
   now: () => number;
   randomBytes: (n: number) => Uint8Array;
   allowedNetworks: Network[];
-  maxAmountAtomic: bigint;
+  /** Optional deployment cap (env MAX_AMOUNT_ATOMIC). Absent = product range only. */
+  maxAmountAtomic?: bigint;
   /** Default invoice lifetime when the request has no `expirySeconds` (T009: 600 s). */
   invoiceTtlMs?: number;
   /** Stage C: Jupiter V1 client (mainnet only). Absent = swap disabled. */
   jupiter?: Jupiter;
-  /** Hard cap for mainnet invoices during the POC (default 1 USDC). */
+  /** Optional mainnet-only cap (env MAX_MAINNET_AMOUNT_ATOMIC). Absent = no extra cap. */
   maxMainnetAmountAtomic?: bigint;
   computeUnitPriceMicroLamports?: bigint;
   sleep?: (ms: number) => Promise<void>;
   /** Stage D: CoinGecko market data (key stays in the Worker). */
   market?: MarketService;
+  /** Feature 002: CoinGecko USDC price in fiat currencies (absent = fiat pricing disabled). */
+  fiat?: FiatService;
   /** T005: per-isolate request throttle (absent = unlimited, e.g. unit tests). */
   rateLimiter?: RateLimiter;
   /** Separate, larger throttle for /v1/rpc/* (status polling would starve the API bucket). */
@@ -191,9 +196,12 @@ export class ApiError extends Error {
   constructor(status: number, code: string, detail?: unknown) { super(code); this.status = status; this.code = code; this.detail = detail; }
 }
 
-/** Product range for NEW invoices (USDC atomic, 6 decimals): 0.01 to 20 USDC inclusive. Stored invoices are never rewritten. */
+/**
+ * Product range for NEW invoices (USDC atomic, 6 decimals). Owner decision 2026-12-13: no business maximum; the upper
+ * bound (1,000,000 USDC) is only a sanity guard against absurd or overflowing input. Stored invoices are never rewritten.
+ */
 export const PRODUCT_MIN_ATOMIC = 10_000n;
-export const PRODUCT_MAX_ATOMIC = 20_000_000n;
+export const PRODUCT_MAX_ATOMIC = 1_000_000_000_000n;
 export const DEFAULT_EXPIRY_SECONDS = 600;
 export const MIN_EXPIRY_SECONDS = 60;
 export const MAX_EXPIRY_SECONDS = 86_400;
@@ -237,6 +245,12 @@ export function invoiceView(inv: Invoice, d: Deps) {
     label: inv.label, memo: inv.memo, origin: inv.origin ?? 'native',
     createdAt: new Date(inv.createdAt).toISOString(), expiresAt: new Date(inv.expiresAt).toISOString(), status,
     payerDeclinedAt: status === 'OPEN' && inv.payerDeclinedAt ? new Date(inv.payerDeclinedAt).toISOString() : null,
+    fiat: inv.fiat ? {
+      kind: inv.fiat.kind ?? 'price',
+      currency: inv.fiat.currency, decimals: FIAT_CURRENCIES[inv.fiat.currency] ?? 0,
+      amountMinor: inv.fiat.amountMinor.toString(), amount: formatMinor(inv.fiat.amountMinor, FIAT_CURRENCIES[inv.fiat.currency] ?? 0),
+      rate: inv.fiat.rate, observedAt: new Date(inv.fiat.observedAt).toISOString(), attribution: ATTRIBUTION,
+    } : null,
     qr: encodeTransferRequest(
       { recipient: inv.recipient, mint: inv.mint, amountAtomic: inv.amountAtomic, reference: inv.reference, label: inv.label, message: null, memo: inv.memo },
       inv.network,
@@ -244,14 +258,11 @@ export function invoiceView(inv: Invoice, d: Deps) {
   };
 }
 
-/** Product range AND every deployment cap apply; the lowest maximum wins (a lower cap is never bypassed). */
+/** Product range AND every configured deployment cap apply; the lowest maximum wins (a lower cap is never bypassed). */
 function assertAmountInRange(net: Network, amountAtomic: bigint, d: Deps) {
   let max = PRODUCT_MAX_ATOMIC;
-  if (d.maxAmountAtomic < max) max = d.maxAmountAtomic;
-  if (net === 'mainnet') {
-    const mainnetCap = d.maxMainnetAmountAtomic ?? 1_000_000n;
-    if (mainnetCap < max) max = mainnetCap;
-  }
+  if (d.maxAmountAtomic !== undefined && d.maxAmountAtomic < max) max = d.maxAmountAtomic;
+  if (net === 'mainnet' && d.maxMainnetAmountAtomic !== undefined && d.maxMainnetAmountAtomic < max) max = d.maxMainnetAmountAtomic;
   if (amountAtomic < PRODUCT_MIN_ATOMIC || amountAtomic > max) {
     throw new ApiError(400, 'AMOUNT_LIMIT', { min: PRODUCT_MIN_ATOMIC.toString(), max: max.toString() });
   }
@@ -263,6 +274,9 @@ export async function createInvoice(body: any, d: Deps) {
   const recipient = pubkey(body.recipient, 'recipient');
   if (typeof body.amountAtomic !== 'string' || !/^[1-9][0-9]{0,19}$/.test(body.amountAtomic)) throw new ApiError(400, 'BAD_FIELD', 'amountAtomic');
   const amountAtomic = BigInt(body.amountAtomic);
+  const hasRef = body.fiatReference !== undefined && body.fiatReference !== null;
+  if (hasRef && body.fiat !== undefined && body.fiat !== null) throw new ApiError(400, 'BAD_FIELD', 'fiat');
+  const fiat = hasRef ? await referenceFiat(body.fiatReference, amountAtomic, d) : await invoiceFiat(body.fiat, amountAtomic, d);
   assertAmountInRange(net, amountAtomic, d);
   const label = text(body.label, 'label');
   const memo = text(body.memo, 'memo');
@@ -272,7 +286,7 @@ export async function createInvoice(body: any, d: Deps) {
     const inv: Invoice = {
       id: hexId(d), network: net, reference: getAddressDecoder().decode(d.randomBytes(32)),
       recipient, mint: USDC_MINTS[net].mint, amountAtomic, label, memo,
-      createdAt: now, expiresAt: now + ttlMs, status: 'OPEN',
+      createdAt: now, expiresAt: now + ttlMs, status: 'OPEN', fiat,
     };
     try {
       await d.store.insertInvoice(inv);
@@ -285,6 +299,51 @@ export async function createInvoice(body: any, d: Deps) {
 }
 
 const URI_MAX = 1024;
+
+/**
+ * Feature 002: the Worker recomputes the USDC amount from its own fresh rate. The client's previewed amount must match
+ * exactly; otherwise 409 FIAT_RATE_CHANGED with the new amount so the merchant confirms again (no silent repricing).
+ */
+async function invoiceFiat(v: unknown, amountAtomic: bigint, d: Deps) {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'object') throw new ApiError(400, 'BAD_FIELD', 'fiat');
+  const f = v as { currency?: unknown; amountMinor?: unknown };
+  let currency: string;
+  try { currency = currencyOf(f.currency); } catch { throw new ApiError(400, 'BAD_FIELD', 'fiat.currency'); }
+  if (typeof f.amountMinor !== 'string' || !/^[1-9][0-9]{0,14}$/.test(f.amountMinor)) throw new ApiError(400, 'BAD_FIELD', 'fiat.amountMinor');
+  if (!d.fiat) throw new ApiError(503, 'FIAT_RATE_UNAVAILABLE', { reason: 'NOT_CONFIGURED' });
+  const q = await d.fiat.freshQuote(currency);
+  const amountMinor = BigInt(f.amountMinor);
+  const expected = fiatToAtomic(amountMinor, q.decimals, q.rate);
+  if (expected !== amountAtomic) {
+    throw new ApiError(409, 'FIAT_RATE_CHANGED', { amountAtomic: expected.toString(), rate: q.rate, observedAt: q.observedAt });
+  }
+  return { currency, amountMinor, rate: q.rate, observedAt: q.observedAtMs, kind: 'price' as const };
+}
+
+/**
+ * Feature 002 (FR-015): USDC-typed invoice gets a reference fiat value in the merchant's currency so both parties show the
+ * same figure. Best effort: no fresh rate (or zero after rounding) = no fiat record; the invoice is still created.
+ */
+async function referenceFiat(v: unknown, amountAtomic: bigint, d: Deps) {
+  if (typeof v !== 'object' || v === null) throw new ApiError(400, 'BAD_FIELD', 'fiatReference');
+  let currency: string;
+  try { currency = currencyOf((v as { currency?: unknown }).currency); } catch { throw new ApiError(400, 'BAD_FIELD', 'fiatReference.currency'); }
+  if (!d.fiat) return null;
+  try {
+    const q = await d.fiat.freshQuote(currency);
+    const amountMinor = atomicToFiatMinor(amountAtomic, q.decimals, q.rate);
+    if (amountMinor <= 0n) return null;
+    return { currency, amountMinor, rate: q.rate, observedAt: q.observedAtMs, kind: 'reference' as const };
+  } catch {
+    return null;
+  }
+}
+
+async function getFiatRate(url: URL, d: Deps) {
+  if (!d.fiat) throw new ApiError(503, 'MARKET_NOT_CONFIGURED');
+  return quoteView(await d.fiat.quote(currencyOf(url.searchParams.get('currency'))));
+}
 
 /** Imported terms must equal the stored invoice exactly (network, recipient, mint, amount, memo). Never substitute either side. */
 function sameTerms(inv: Invoice, net: Network, r: { recipient: string; mint: string; amountAtomic: bigint; memo: string | null }): boolean {
@@ -615,6 +674,7 @@ export async function route(req: Request, d: Deps): Promise<Response> {
     if (req.method === 'POST' && p === '/v1/payments/verify') return Response.json(await verifyPayment(await json(req, d), d));
     if (req.method === 'POST' && p === '/v1/payments/decline') return Response.json(await declinePayment(await json(req, d), d));
     if (req.method === 'GET' && p === '/v1/market') return Response.json(await getMarket(url, d));
+    if (req.method === 'GET' && p === '/v1/fiat/rate') return Response.json(await getFiatRate(url, d));
     if (req.method === 'POST' && p === '/v1/options') return Response.json(await getOptions(await json(req, d), d));
     if (req.method === 'POST' && isRpc) return await proxyRpc(p.slice('/v1/rpc/'.length), await json(req, d), d);
     return Response.json({ code: 'NOT_FOUND' }, { status: 404 });

@@ -20,6 +20,17 @@ export interface Invoice {
   origin?: InvoiceOrigin;
   /** Payer said they stopped before sending (ms). Hint only: never changes status, never blocks a later payment. */
   payerDeclinedAt?: number | null;
+  /** Feature 002: fiat price the USDC amount was derived from. Informational, immutable. Absent/null = plain USDC invoice. */
+  fiat?: InvoiceFiat | null;
+}
+
+export interface InvoiceFiat {
+  currency: string;
+  amountMinor: bigint;
+  rate: string;
+  observedAt: number;
+  /** `price` = merchant typed the fiat amount; `reference` = fiat value of a USDC-typed amount. */
+  kind: 'price' | 'reference';
 }
 
 export interface Attempt {
@@ -140,6 +151,7 @@ interface InvoiceRow {
   label: string | null; memo: string | null; created_at: number; expires_at: number; status: InvoiceStatus;
   origin?: InvoiceOrigin | null;
   payer_declined_at?: number | null;
+  fiat_currency?: string | null; fiat_amount_minor?: string | null; fiat_rate?: string | null; fiat_observed_at?: number | null; fiat_kind?: string | null;
 }
 
 export class D1Store implements Store {
@@ -148,8 +160,9 @@ export class D1Store implements Store {
   async insertInvoice(i: Invoice) {
     try {
       await this.db.prepare(
-        'INSERT INTO invoices (id, network, reference, recipient, mint, amount_atomic, label, memo, created_at, expires_at, status, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).bind(i.id, i.network, i.reference, i.recipient, i.mint, i.amountAtomic.toString(), i.label, i.memo, i.createdAt, i.expiresAt, i.status, i.origin ?? 'native').run();
+        'INSERT INTO invoices (id, network, reference, recipient, mint, amount_atomic, label, memo, created_at, expires_at, status, origin, fiat_currency, fiat_amount_minor, fiat_rate, fiat_observed_at, fiat_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(i.id, i.network, i.reference, i.recipient, i.mint, i.amountAtomic.toString(), i.label, i.memo, i.createdAt, i.expiresAt, i.status, i.origin ?? 'native',
+        i.fiat?.currency ?? null, i.fiat ? i.fiat.amountMinor.toString() : null, i.fiat?.rate ?? null, i.fiat?.observedAt ?? null, i.fiat?.kind ?? null).run();
     } catch (e) {
       if (String(e).includes('UNIQUE') && String(e).includes('reference')) throw new DuplicateReference();
       throw e;
@@ -240,5 +253,8 @@ function rowToInvoice(r: InvoiceRow | null): Invoice | null {
     amountAtomic: BigInt(r.amount_atomic), label: r.label, memo: r.memo,
     createdAt: r.created_at, expiresAt: r.expires_at, status: r.status, origin: r.origin ?? 'native',
     payerDeclinedAt: r.payer_declined_at ?? null,
+    fiat: r.fiat_currency && r.fiat_amount_minor && r.fiat_rate && r.fiat_observed_at != null
+      ? { currency: r.fiat_currency, amountMinor: BigInt(r.fiat_amount_minor), rate: r.fiat_rate, observedAt: r.fiat_observed_at, kind: r.fiat_kind === 'reference' ? 'reference' as const : 'price' as const }
+      : null,
   };
 }

@@ -22,9 +22,9 @@ class AmountKeypadTest {
     }
 
     @Test
-    fun atMostSixDecimalsAndThreeWholeDigits() {
+    fun atMostSixDecimalsAndSevenWholeDigits() {
         assertEquals("0.123456", type(".", "1", "2", "3", "4", "5", "6", "7"))
-        assertEquals("123", type("1", "2", "3", "4"))
+        assertEquals("1234567", type("1", "2", "3", "4", "5", "6", "7", "8"))
     }
 
     @Test

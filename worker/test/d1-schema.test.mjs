@@ -58,6 +58,17 @@ test('D1Store round-trips invoices, attempts, and enriched receipts against migr
     const inv = await store.getInvoice('inv-1');
     assert.equal(inv?.id, 'inv-1');
     assert.equal(inv?.origin, 'native');
+    assert.equal(inv?.fiat, null, 'pre-002 style insert has no fiat');
+
+    // Feature 002: fiat columns (migration 0006) round-trip; amount stays the only payment term.
+    await store.insertInvoice({
+      id: 'inv-fiat', network: 'devnet', reference: 'RefF111111111111111111111111111111111111111',
+      recipient: 'Rec1111111111111111111111111111111111111111', mint: '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU',
+      amountAtomic: 2_108_760n, label: null, memo: null, createdAt: 1_700_000_000_000, expiresAt: 1_700_000_600_000, status: 'OPEN',
+      fiat: { currency: 'VND', amountMinor: 55_000n, rate: '26081.67954248384', observedAt: 1_699_999_990_000, kind: 'reference' },
+    });
+    const fi = await store.getInvoiceByReference('RefF111111111111111111111111111111111111111');
+    assert.deepEqual(fi?.fiat, { currency: 'VND', amountMinor: 55_000n, rate: '26081.67954248384', observedAt: 1_699_999_990_000, kind: 'reference' });
 
     await store.insertAttempt({
       id: 'att-1',

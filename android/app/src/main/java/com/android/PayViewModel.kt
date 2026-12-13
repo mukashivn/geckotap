@@ -68,11 +68,13 @@ sealed interface PayStage {
         val attribution: String?,
         val marketAgeSec: Long? = null,
         val marketStale: Boolean = false,
+        /** Feature 002: merchant's fiat price (informational; the payer always pays the USDC amount). */
+        val fiat: JournalFiat? = null,
     ) : PayStage
     data object Building : PayStage
     data class Review(val data: ReviewData, val notice: String?) : PayStage
     data class Working(val message: String, val chainPhase: ReviewModel.ChainPhase? = null) : PayStage
-    data class Done(val signature: String, val status: InvoiceStatus?, val receipt: JournalReceipt?, val message: String, val explorerUrl: String) : PayStage
+    data class Done(val signature: String, val status: InvoiceStatus?, val receipt: JournalReceipt?, val message: String, val explorerUrl: String, val network: Network = Network.DEVNET, val fiat: JournalFiat? = null) : PayStage
     /** Payment may be on the network: the payer is told not to pay again and only read-only checks run (FR-017). */
     data class Waiting(val view: StatusView, val signature: String, val explorerUrl: String) : PayStage
     data class Failed(val view: StatusView) : PayStage
@@ -111,6 +113,8 @@ class PayDeps(
     val log: (String) -> Unit,
     /** Max time one wallet session (authorize + sign) may stay open before the app gives up; below the MWA client's own 90 s. */
     val walletTimeoutMs: Long = WALLET_TIMEOUT_MS,
+    /** Feature 002 (FR-016): `GET /v1/fiat/rate` for a currency code; tests leave it failing (no fiat). */
+    val fiatRate: suspend (String) -> JSONObject = { throw IllegalStateException("no fiat rate") },
 ) {
     companion object {
         const val WALLET_TIMEOUT_MS = 60_000L
@@ -119,6 +123,7 @@ class PayDeps(
 
         fun production() = PayDeps(
             post = { url, body -> PocHttp.post(url, body) },
+            fiatRate = { code -> PocHttp.get("${PocHttp.WORKER}/v1/fiat/rate?currency=$code") },
             rpc = { PocRpcClient(rpcUrl(it)) },
             chain = { network ->
                 object : ChainLookup {
@@ -181,7 +186,7 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
     private val _state = LoggedState(PayUiState())
     val state: StateFlow<PayUiState> = _state.asStateFlow()
 
-    private class Resolved(val request: SolanaPay.TransferRequest, val invoiceId: String, val external: Boolean, val expiresAtMs: Long, val network: Network)
+    private class Resolved(val request: SolanaPay.TransferRequest, val invoiceId: String, val external: Boolean, val expiresAtMs: Long, val network: Network, val fiat: JournalFiat? = null)
     private class Built(val verified: VerifiedPayment, val review: ReviewData, val raw: JSONObject, val requestedAt: Long)
 
     /** Raised inside the wallet session when the fresh build differs from what was approved. */
@@ -311,7 +316,7 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
                     return@launch failToInput(msg, statusCode, cleanText)
                 }
                 val expiresAt = java.time.Instant.parse(view.getString("expiresAt")).toEpochMilli()
-                val r = Resolved(req, view.getString("id"), view.optString("origin", "native") == "external", expiresAt, network)
+                val r = Resolved(req, view.getString("id"), view.optString("origin", "native") == "external", expiresAt, network, FiatPricing.fromInvoiceView(view))
                 if (now() >= expiresAt) {
                     return@launch failToInput(PaymentStatus.requestClosedMessage("EXPIRED")!!, "INVOICE_EXPIRED", cleanText)
                 }
@@ -348,7 +353,7 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
 
     /** Shows the request and, best effort, the options list (estimates work without a wallet). */
     private fun loadRequest(r: Resolved, payer: String?) {
-        val base = PayStage.Request(r.request, r.external, r.expiresAtMs, null, null, null)
+        val base = PayStage.Request(r.request, r.external, r.expiresAtMs, null, null, null, fiat = r.fiat)
         _state.value = PayUiState(base)
         job = scope.launch {
             val stage = try {
@@ -435,7 +440,7 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
             JournalInvoice(
                 id = r.invoiceId, wallet = payer, network = r.network, direction = Direction.PAID, recipient = r.request.recipient, mint = r.request.mint,
                 amountAtomic = r.request.amountAtomic, reference = r.request.reference, label = r.request.label, memo = r.request.memo,
-                createdAtMs = now, expiresAtMs = r.expiresAtMs, status = InvoiceStatus.OPEN, external = r.external,
+                createdAtMs = now, expiresAtMs = r.expiresAtMs, status = InvoiceStatus.OPEN, external = r.external, fiat = r.fiat,
             ),
         )
     }
@@ -813,6 +818,7 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
         var last: JournalReceipt? = null
         var status: InvoiceStatus? = null
         var serverErrors = 0
+        var payerFiatTried = false
         for (i in 0 until VERIFY_TRIES) {
             try {
                 val r = deps.post("${PocHttp.WORKER}/v1/payments/verify", JSONObject().put("invoiceId", invoiceId).put("signature", sig))
@@ -835,7 +841,8 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
                         if (status != null) journal.upsertInvoice(inv.copy(status = status))
                         journal.upsertAttempt(attempt.copy(state = AttemptState.VERIFIED, updatedAtMs = now()))
                         last = receipt
-                        _state.value = PayUiState(PayStage.Done(sig, status, receipt, doneMessage(receipt), explorer))
+                        _state.value = PayUiState(PayStage.Done(sig, status, receipt, doneMessage(receipt), explorer, network, (_state.value.stage as? PayStage.Done)?.fiat ?: inv.fiat))
+                        if (inv.fiat == null && !payerFiatTried) { payerFiatTried = true; snapshotPayerFiat(payer, network, inv.id) }
                         if (receipt.commitment == Commitment.FINALIZED) return
                     }
                 }
@@ -853,6 +860,26 @@ internal class PayFlow(private val scope: CoroutineScope, private val journal: P
         }
         // Landed on chain, server check pending: still "do not pay again". Attempt stays resolvable.
         if (last == null) waiting(attempt, network, FailureKind.VERIFY_PENDING)
+    }
+
+    /**
+     * Feature 002 (FR-016): only when the invoice carries no GeckoTap fiat (external request), store the value of the USDC amount in the
+     * payer's own fiat at confirmation. Best effort in its own coroutine: never delays or changes the payment result.
+     */
+    private fun snapshotPayerFiat(payer: String, network: Network, invoiceId: String) {
+        scope.launch {
+            runCatching {
+                val prefs = journal.preferences()
+                val c = SettingsModel.pricingCurrency(prefs)
+                val q = FiatPricing.parseQuote(deps.fiatRate(c.name), c)
+                check(q.usable(now())) { "stale" }
+                val cur = journal.invoice(payer, network, invoiceId)?.takeIf { it.direction == Direction.PAID } ?: return@runCatching
+                if (cur.fiat != null) return@runCatching
+                val f = FiatPricing.referenceOf(cur.amountAtomic, q, JournalFiat.PAYER) ?: return@runCatching
+                journal.upsertInvoice(cur.copy(fiat = f))
+                (_state.value.stage as? PayStage.Done)?.let { d -> _state.value = PayUiState(d.copy(fiat = f)) }
+            }.onFailure { if (it is CancellationException) throw it; deps.log("payer fiat skipped: ${it::class.simpleName}") }
+        }
     }
 
     private fun doneMessage(r: JournalReceipt) =

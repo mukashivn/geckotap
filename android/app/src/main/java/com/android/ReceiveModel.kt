@@ -6,7 +6,8 @@ import java.time.Instant
 /** Pure merchant-side rules for creating an invoice (no Android types; unit tested). */
 object ReceiveModel {
     const val MIN_ATOMIC = 10_000L // 0.01 USDC
-    const val MAX_ATOMIC = 20_000_000L // 20 USDC
+    /** No business maximum (owner decision 2026-12-13): 1,000,000 USDC is only a sanity bound against absurd input. */
+    const val MAX_ATOMIC = 1_000_000_000_000L
     const val DECIMALS = 6
 
     private val AMOUNT_RE = Regex("^(0|[1-9][0-9]*)(\\.[0-9]+)?$")
@@ -26,7 +27,7 @@ object ReceiveModel {
         if (frac.length > DECIMALS) return Amount.Invalid(Amount.Reason.TOO_MANY_DECIMALS)
         // Integer part is bounded before arithmetic so huge input cannot overflow.
         val whole = s.substringBefore('.')
-        if (whole.length > 3) return Amount.Invalid(Amount.Reason.TOO_HIGH)
+        if (whole.length > 7) return Amount.Invalid(Amount.Reason.TOO_HIGH)
         val atomic = whole.toLong() * 1_000_000L + frac.padEnd(DECIMALS, '0').ifEmpty { "0" }.toLong()
         return when {
             atomic < MIN_ATOMIC -> Amount.Invalid(Amount.Reason.TOO_LOW)
@@ -56,12 +57,14 @@ object ReceiveModel {
 
     fun expirySeconds(prefs: JournalPreferences): Int = prefs.defaultExpirySeconds
 
-    fun createRequest(network: Network, recipient: String, atomic: Long, label: String?, memo: String?, expirySeconds: Int): JSONObject {
+    fun createRequest(network: Network, recipient: String, atomic: Long, label: String?, memo: String?, expirySeconds: Int, fiat: Pair<FiatPricing.Currency, Long>? = null, reference: FiatPricing.Currency? = null): JSONObject {
         val o = JSONObject()
             .put("network", if (network == Network.MAINNET) "mainnet" else "devnet")
             .put("recipient", recipient)
             .put("amountAtomic", atomic.toString())
             .put("expirySeconds", expirySeconds)
+        fiat?.let { (c, minor) -> o.put("fiat", JSONObject().put("currency", c.name).put("amountMinor", minor.toString())) }
+        if (fiat == null) reference?.takeIf { it.isFiat }?.let { o.put("fiatReference", JSONObject().put("currency", it.name)) }
         label?.trim()?.takeIf { it.isNotEmpty() }?.let { o.put("label", it) }
         memo?.trim()?.takeIf { it.isNotEmpty() }?.let { o.put("memo", it) }
         return o
@@ -123,5 +126,36 @@ object ReceiveModel {
         createdAtMs = Instant.parse(view.getString("createdAt")).toEpochMilli(),
         expiresAtMs = Instant.parse(view.getString("expiresAt")).toEpochMilli(),
         status = InvoiceStatus.valueOf(view.getString("status")),
+        fiat = FiatPricing.fromInvoiceView(view),
     )
+
+    /** Highest amount a new invoice may request on [network]: the sanity bound only (no per-network cap). */
+    @Suppress("UNUSED_PARAMETER")
+    fun maxAtomic(network: Network): Long = MAX_ATOMIC
+
+    /** Fiat entry result: the USDC amount to request (half-up from the quote) or why not. */
+    sealed interface FiatAmount {
+        data class Valid(val amountMinor: Long, val atomic: Long) : FiatAmount
+        data class Invalid(val reason: Amount.Reason, val atomic: Long? = null) : FiatAmount
+    }
+
+    fun fiatAmount(text: String, quote: FiatPricing.Quote, network: Network): FiatAmount {
+        if (text.isEmpty()) return FiatAmount.Invalid(Amount.Reason.EMPTY)
+        val minor = FiatPricing.parseMinor(text, quote.currency) ?: return FiatAmount.Invalid(Amount.Reason.MALFORMED)
+        val atomic = FiatPricing.toAtomic(minor, quote.currency.decimals, quote.rate) ?: return FiatAmount.Invalid(Amount.Reason.MALFORMED)
+        return when {
+            atomic < MIN_ATOMIC -> FiatAmount.Invalid(Amount.Reason.TOO_LOW, atomic)
+            atomic > maxAtomic(network) -> FiatAmount.Invalid(Amount.Reason.TOO_HIGH, atomic)
+            else -> FiatAmount.Valid(minor, atomic)
+        }
+    }
+
+    /** Limit expressed in the fiat currency (rounded outward so the shown bound is always inside the USDC range). */
+    fun fiatLimit(atomic: Long, quote: FiatPricing.Quote, roundUp: Boolean): String {
+        val (rn, scale) = FiatPricing.parseDecimal(quote.rate) ?: return ""
+        val num = java.math.BigInteger.valueOf(atomic).multiply(rn).multiply(java.math.BigInteger.TEN.pow(quote.currency.decimals))
+        val den = java.math.BigInteger.TEN.pow(6 + scale)
+        val q = num.divide(den).let { if (roundUp && num.mod(den).signum() != 0) it.add(java.math.BigInteger.ONE) else it }
+        return FiatPricing.formatWithCode(q.toLong(), quote.currency)
+    }
 }

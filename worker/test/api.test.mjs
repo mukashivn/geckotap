@@ -73,7 +73,7 @@ test('create invoice rejects bad input and disabled network', async () => {
     [{ amountAtomic: '0' }, 'BAD_FIELD'],
     [{ amountAtomic: '01' }, 'BAD_FIELD'],
     [{ amountAtomic: '1.5' }, 'BAD_FIELD'],
-    [{ amountAtomic: '100000001' }, 'AMOUNT_LIMIT'],
+    [{ amountAtomic: '1000000000001' }, 'AMOUNT_LIMIT'],
     [{ label: 'a\u202eb' }, 'BAD_FIELD'],
     [{ label: 'x'.repeat(65) }, 'BAD_FIELD'],
   ]) {
@@ -364,9 +364,9 @@ test('T005 logs are sanitized: RPC URL, key, upstream body, request body never r
 
 // --- T007: create range / expiry / old rows ----------------------------------------------
 
-test('T007 amount range: 9999 and 20000001 refused, 10000 and 20000000 accepted (atomic, inclusive)', async () => {
-  const d = deps();
-  for (const [atomic, ok] of [['9999', false], ['10000', true], ['10001', true], ['20000000', true], ['20000001', false]]) {
+test('T007 amount range: no business maximum; 9999 and above the 1,000,000 USDC sanity bound refused (atomic, inclusive)', async () => {
+  const d = deps({ maxAmountAtomic: undefined });
+  for (const [atomic, ok] of [['9999', false], ['10000', true], ['20000001', true], ['1000000000000', true], ['1000000000001', false]]) {
     const { status, body } = await mkInvoice(d, { amountAtomic: atomic });
     if (ok) {
       assert.equal(status, 201, atomic);
@@ -381,11 +381,11 @@ test('T007 amount range: 9999 and 20000001 refused, 10000 and 20000000 accepted 
 });
 
 test('T007 range detail tells the client the product bounds', async () => {
-  const d = deps();
+  const d = deps({ maxAmountAtomic: undefined });
   const low = await mkInvoice(d, { amountAtomic: '9999' });
-  assert.deepEqual(low.body.detail, { min: '10000', max: '20000000' });
-  const high = await mkInvoice(d, { amountAtomic: '20000001' });
-  assert.deepEqual(high.body.detail, { min: '10000', max: '20000000' });
+  assert.deepEqual(low.body.detail, { min: '10000', max: '1000000000000' });
+  const high = await mkInvoice(d, { amountAtomic: '1000000000001' });
+  assert.deepEqual(high.body.detail, { min: '10000', max: '1000000000000' });
 });
 
 test('T007 lower deployment caps are never bypassed by the product range', async () => {
@@ -405,10 +405,9 @@ test('T007 lower deployment caps are never bypassed by the product range', async
   // same amount on devnet is not subject to the mainnet cap
   assert.equal((await mkInvoice(m, { amountAtomic: '30001' })).status, 201);
 
-  // release cap raised to the product maximum: exactly 20 USDC, no more
-  const full = deps({ allowedNetworks: ['mainnet'], maxMainnetAmountAtomic: 20_000_000n });
-  assert.equal((await mkInvoice(full, { network: 'mainnet', amountAtomic: '20000000' })).status, 201);
-  assert.equal((await mkInvoice(full, { network: 'mainnet', amountAtomic: '20000001' })).body.code, 'AMOUNT_LIMIT');
+  // no caps configured: mainnet accepts amounts above the old 1 and 20 USDC limits
+  const open = deps({ allowedNetworks: ['mainnet'], maxAmountAtomic: undefined });
+  assert.equal((await mkInvoice(open, { network: 'mainnet', amountAtomic: '500000000' })).status, 201);
 });
 
 test('T007 expiry: default 600 s, bounded expirySeconds, absolute deadline computed by the Worker', async () => {

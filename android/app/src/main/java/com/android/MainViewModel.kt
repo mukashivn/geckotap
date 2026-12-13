@@ -37,6 +37,9 @@ data class WalletUiState(
     val pendingReview: String? = null, // non-null = verified unsigned tx waiting for user approval
     val mainnet: Boolean = true,
     val defaultExpirySeconds: Int = JournalPreferences.DEFAULT_EXPIRY_SECONDS,
+    val pricingCurrency: FiatPricing.Currency = FiatPricing.Currency.USD,
+    /** Receive entry mode: true = type the fiat price, false = type USDC (default). */
+    val fiatEntry: Boolean = false,
     val walletBalances: WalletBalances? = null,
     /** Raw failure message of the last connect attempt, shown once in a bottom sheet then cleared. */
     val connectError: String? = null,
@@ -89,6 +92,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         WalletUiState(
             mainnet = journal.preferences().network == Network.MAINNET,
             defaultExpirySeconds = journal.preferences().defaultExpirySeconds,
+            pricingCurrency = SettingsModel.pricingCurrency(journal.preferences()),
+            fiatEntry = SettingsModel.fiatEntry(journal.preferences()),
         ),
     )
     val uiState: StateFlow<WalletUiState> = _uiState.asStateFlow()
@@ -156,6 +161,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDefaultExpiry(seconds: Int) {
         val next = SettingsModel.updateDefaultExpiry(journal, seconds)
         _uiState.update { it.copy(defaultExpirySeconds = next.defaultExpirySeconds) }
+    }
+
+    fun setPricingCurrency(c: FiatPricing.Currency) {
+        val next = SettingsModel.updatePricingCurrency(journal, c)
+        _uiState.update { it.copy(pricingCurrency = SettingsModel.pricingCurrency(next)) }
+    }
+
+    /** Receive `<fiat> | USDC` switch; remembered across launches (FR-003). */
+    fun setFiatEntry(fiat: Boolean) {
+        val next = SettingsModel.updateEntryMode(journal, fiat)
+        _uiState.update { it.copy(fiatEntry = SettingsModel.fiatEntry(next)) }
     }
 
     /** POC network toggle (kept for developer harness). */

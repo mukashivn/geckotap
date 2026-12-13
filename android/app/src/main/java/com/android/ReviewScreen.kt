@@ -449,6 +449,11 @@ private fun SuccessContent(
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(6.dp))
+            stage.fiat?.let { f ->
+                Text(FiatPricing.priceText(f), color = GeckoGreen, style = TabularFigureStyle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+                Text(FiatPricing.rateText(f), color = TextSecondary, fontSize = 11.sp, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(6.dp))
+            }
             Text(stage.message, color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
             receipt?.let { PaymentRecovery.flagNote(it) }?.let { note ->
                 Spacer(Modifier.height(12.dp))
@@ -470,6 +475,13 @@ private fun SuccessContent(
                             Text(if (receipt.commitment == Commitment.FINALIZED) "Paid" else "Confirmed", color = GeckoGreen, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         }
                         HorizontalDivider(color = BorderSubtle)
+                        HistoryModel.paidWithText(receipt.debitAtomic, receipt.debitMint, stage.network)?.let { paidWith ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Paid with", color = TextSecondary, fontSize = 14.sp)
+                                Text(paidWith, color = TextPrimary, style = TabularFigureStyle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            HorizontalDivider(color = BorderSubtle)
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().clickable { copyAddressToClipboard(context, stage.signature); copiedSig = true },
@@ -513,6 +525,8 @@ private fun SuccessContent(
                     val shareBody = buildString {
                         append("GeckoTap payment receipt\n")
                         if (amountDisplay != null) append("Amount: $amountDisplay USDC\n")
+                        stage.fiat?.let { append("Value: ${FiatPricing.priceText(it)} (${FiatPricing.rateText(it)})\n") }
+                        receipt?.let { HistoryModel.paidWithText(it.debitAtomic, it.debitMint, stage.network) }?.let { append("Paid with: $it\n") }
                         append("Signature: ${stage.signature}\n")
                         append(stage.explorerUrl)
                     }

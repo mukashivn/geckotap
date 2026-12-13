@@ -68,7 +68,23 @@ data class JournalInvoice(
     val expiresAtMs: Long,
     val status: InvoiceStatus,
     val external: Boolean = false,
+    /** Feature 002: fiat price the USDC amount was derived from. Informational only (not a payment term). */
+    val fiat: JournalFiat? = null,
 )
+
+/**
+ * Fiat details of an invoice: [currency] code, [amountMinor] in its minor units, [rate] fiat per 1 USDC (CoinGecko), [observedAtMs].
+ * [kind]: [PRICE] merchant typed the fiat price; [REFERENCE] Worker's fiat value of a USDC-typed invoice (shared by both parties);
+ * [PAYER] payer-side snapshot for an external request with no GeckoTap fiat (FR-016).
+ */
+data class JournalFiat(val currency: String, val amountMinor: Long, val rate: String, val observedAtMs: Long, val kind: String = PRICE) {
+    val isPrice get() = kind == PRICE
+    companion object {
+        const val PRICE = "price"
+        const val REFERENCE = "reference"
+        const val PAYER = "payer"
+    }
+}
 
 /** Payer-side attempt. Holds identifiers and progress only: never keys, never seeds, never signed bytes. */
 data class JournalAttempt(
@@ -117,8 +133,14 @@ data class JournalPreferences(
     val network: Network = Network.MAINNET,
     val defaultExpirySeconds: Int = DEFAULT_EXPIRY_SECONDS,
     val usdDisplay: Boolean = true,
+    /** Feature 002: merchant fiat currency code; "" (or legacy "USDC") = device region default. */
+    val pricingCurrency: String = "",
+    /** Feature 002: last Receive entry mode, [ENTRY_USDC] (default) or [ENTRY_FIAT]. */
+    val entryMode: String = ENTRY_USDC,
 ) {
     companion object {
+        const val ENTRY_USDC = "USDC"
+        const val ENTRY_FIAT = "FIAT"
         const val DEFAULT_EXPIRY_SECONDS = 600
         const val MIN_EXPIRY_SECONDS = 60
         const val MAX_EXPIRY_SECONDS = 86_400
@@ -150,7 +172,7 @@ class PaymentJournal(private val storage: JournalStorage) {
         val old = d.invoices[invoice.id]
         if (old != null) {
             require(termsOf(old) == termsOf(invoice)) { "invoice ${invoice.id}: payment terms are immutable" }
-            d.invoices[invoice.id] = invoice.copy(status = mergeStatus(old.status, invoice.status), createdAtMs = old.createdAtMs)
+            d.invoices[invoice.id] = invoice.copy(status = mergeStatus(old.status, invoice.status), createdAtMs = old.createdAtMs, fiat = invoice.fiat ?: old.fiat)
         } else d.invoices[invoice.id] = invoice
     }
 
@@ -275,11 +297,13 @@ private fun JournalInvoice.toJson() = JSONObject().put("id", id).put("wallet", w
     .put("recipient", recipient).put("mint", mint).put("amountAtomic", amountAtomic.toString()).put("reference", reference)
     .putNullable("label", label).putNullable("memo", memo).put("createdAtMs", createdAtMs).put("expiresAtMs", expiresAtMs)
     .put("status", status.name).put("external", external)
+    .also { o -> fiat?.let { o.put("fiat", JSONObject().put("currency", it.currency).put("amountMinor", it.amountMinor.toString()).put("rate", it.rate).put("observedAtMs", it.observedAtMs).put("kind", it.kind)) } }
 
 private fun JSONObject.toInvoice() = JournalInvoice(
     getString("id"), getString("wallet"), Network.valueOf(getString("network")), Direction.valueOf(getString("direction")),
     getString("recipient"), getString("mint"), getString("amountAtomic").toLong(), getString("reference"), optStr("label"), optStr("memo"),
     getLong("createdAtMs"), getLong("expiresAtMs"), InvoiceStatus.valueOf(getString("status")), getBoolean("external"),
+    optJSONObject("fiat")?.let { JournalFiat(it.getString("currency"), it.getString("amountMinor").toLong(), it.getString("rate"), it.getLong("observedAtMs"), it.optString("kind", JournalFiat.PRICE).ifEmpty { JournalFiat.PRICE }) },
 )
 
 private fun JournalAttempt.toJson() = JSONObject().put("id", id).put("invoiceId", invoiceId).put("wallet", wallet).put("network", network.name)
@@ -309,9 +333,13 @@ private fun JSONObject.toReceipt() = JournalReceipt(
 )
 
 private fun JournalPreferences.toJson() = JSONObject().put("onboardingDone", onboardingDone).put("startTab", startTab.name)
-    .put("network", network.name).put("defaultExpirySeconds", defaultExpirySeconds).put("usdDisplay", usdDisplay)
+    .put("network", network.name).put("defaultExpirySeconds", defaultExpirySeconds).put("usdDisplay", usdDisplay).put("pricingCurrency", pricingCurrency).put("entryMode", entryMode)
 
 private fun JSONObject.toPrefs() = JournalPreferences(
     getBoolean("onboardingDone"), StartTab.valueOf(getString("startTab")), Network.valueOf(getString("network")),
-    getInt("defaultExpirySeconds"), getBoolean("usdDisplay"),
+    getInt("defaultExpirySeconds"), getBoolean("usdDisplay"), optString("pricingCurrency", ""),
+    // Early 002 builds stored a fiat pricingCurrency to mean "price in fiat"; keep that choice as FIAT entry.
+    optString("entryMode", "").ifEmpty {
+        if (FiatPricing.Currency.fromCode(optString("pricingCurrency", "")).isFiat) JournalPreferences.ENTRY_FIAT else JournalPreferences.ENTRY_USDC
+    },
 )

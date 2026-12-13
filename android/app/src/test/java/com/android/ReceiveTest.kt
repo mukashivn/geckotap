@@ -39,7 +39,10 @@ class ReceiveTest {
         assertEquals(10_000L, atomic("0.01"))
         assertEquals(20_000_000L, atomic("20"))
         assertEquals(ReceiveModel.Amount.Reason.TOO_LOW, invalid("0.009999"))
-        assertEquals(ReceiveModel.Amount.Reason.TOO_HIGH, invalid("20.000001"))
+        assertEquals(ReceiveModel.Amount.Valid(20_000_001L), ReceiveModel.parseAmountInput("20.000001"))
+        assertEquals(1_000_000_000_000L, atomic("1000000"))
+        assertEquals(ReceiveModel.Amount.Reason.TOO_HIGH, invalid("1000000.000001"))
+        assertEquals(ReceiveModel.Amount.Reason.TOO_HIGH, invalid("10000000"))
     }
 
     @Test fun malformedEntriesAreRejected() {

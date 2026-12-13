@@ -35,7 +35,7 @@ object PayLink {
     @Suppress("UNUSED_PARAMETER")
     fun fromInput(source: Source, text: String?, network: Network): Result = parse(text.orEmpty(), network)
 
-    /** Strict parse for [network] plus the product amount range (0.01 – 20 USDC). Never rounds, never guesses. */
+    /** Strict parse for [network] plus the product amount range (min 0.01 USDC, sanity max). Never rounds, never guesses. */
     fun parse(text: String, network: Network): Result {
         val s = text.trim()
         if (s.isEmpty()) return Result.Invalid("EMPTY", "Paste a Solana Pay link.")
@@ -49,7 +49,7 @@ object PayLink {
             return Result.Invalid(code, message(code, network))
         }
         if (req.amountAtomic < ReceiveModel.MIN_ATOMIC || req.amountAtomic > ReceiveModel.MAX_ATOMIC) {
-            return Result.Invalid("AMOUNT_OUT_OF_RANGE", "The amount must be between 0.01 and 20 USDC.")
+            return Result.Invalid("AMOUNT_OUT_OF_RANGE", "The amount must be at least 0.01 USDC.")
         }
         return Result.Valid(req)
     }

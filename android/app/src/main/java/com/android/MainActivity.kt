@@ -127,7 +127,7 @@ class MainActivity : ComponentActivity() {
                     val w = walletNow ?: return@LaunchedEffect
                     pendingCreate?.let { (amount, recipient, label) ->
                         pendingCreate = null
-                        receiveVm.create(w, network, amount, recipient ?: w, label)
+                        receiveVm.submit(w, network, state.pricingCurrency, state.fiatEntry, amount, recipient ?: w, label)
                     }
                     if (pendingPayConnect || (inPay && pay.stage is PayStage.Request)) {
                         pendingPayConnect = false
@@ -135,6 +135,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                var receiveAddressSheet by remember { mutableStateOf(false) }
                 val inFullScreenFlow = inPay || receive.invoice != null || selectedReceiptEntry != null || (devTools && walletNow != null)
                 val showRootChrome = onboarded && ShellModel.showBottomBar(inFullScreenFlow)
 
@@ -148,6 +149,8 @@ class MainActivity : ComponentActivity() {
                                 network = network,
                                 walletAddress = walletNow,
                                 onWalletChipClick = { tab = AppTab.WALLET },
+                                // Receive: the connected-address chip opens the receive-address sheet.
+                                onAddressChipClick = if (tab == AppTab.RECEIVE && receive.invoice == null) ({ receiveAddressSheet = true }) else null,
                             )
                         }
                     },
@@ -255,16 +258,28 @@ class MainActivity : ComponentActivity() {
                                 busy = receive.busy,
                                 error = receive.error,
                                 usdcAccountFound = receive.usdcAccountFound,
+                                pricingCurrency = state.pricingCurrency,
+                                fiatEntry = state.fiatEntry,
+                                onFiatEntryChange = { viewModel.setFiatEntry(it) },
+                                quote = receive.quote,
+                                quoteLoading = receive.quoteLoading,
+                                quoteError = receive.quoteError,
+                                rateChanged = receive.rateChanged,
+                                onRefreshQuote = { receiveVm.refreshQuote(state.pricingCurrency) },
+                                onClearRateChanged = { receiveVm.clearRateChanged() },
                                 onRecipientChanged = { addr -> receiveVm.checkUsdcAccount(addr, network) },
                                 onCreate = { amount, recipient, label ->
                                     if (wallet == null) {
                                         pendingCreate = Triple(amount, recipient, label)
                                         connectPromptReason = ConnectReason.RECEIVE
                                     } else {
-                                        receiveVm.create(wallet, network, amount, recipient ?: wallet, label)
+                                        receiveVm.submit(wallet, network, state.pricingCurrency, state.fiatEntry, amount, recipient ?: wallet, label)
                                     }
                                 },
                                 onClearError = { receiveVm.clearError() },
+                                showAddressSheet = receiveAddressSheet,
+                                onAddressSheetOpen = { receiveAddressSheet = true },
+                                onAddressSheetDismiss = { receiveAddressSheet = false },
                                 modifier = pad,
                             )
                         }
@@ -299,6 +314,8 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onSelectExpiry = { seconds -> viewModel.setDefaultExpiry(seconds) },
+                            pricingCurrency = state.pricingCurrency,
+                            onSelectPricingCurrency = { c -> viewModel.setPricingCurrency(c) },
                             onDeveloperTools = if (debuggable && wallet != null) ({ devTools = true }) else null,
                             modifier = pad,
                         )

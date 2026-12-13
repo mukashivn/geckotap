@@ -72,8 +72,11 @@ fun SettingsScreen(
     onSelectExpiry: (Int) -> Unit,
     onDeveloperTools: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    pricingCurrency: FiatPricing.Currency = FiatPricing.Currency.USD,
+    onSelectPricingCurrency: (FiatPricing.Currency) -> Unit = {},
 ) {
     var showNetworkSheet by remember { mutableStateOf(false) }
+    var showCurrencySheet by remember { mutableStateOf(false) }
     var showExpirySheet by remember { mutableStateOf(false) }
     var showSlippageInfo by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
@@ -98,6 +101,13 @@ fun SettingsScreen(
         // PAYMENTS
         SettingsSection("PAYMENTS") {
             SettingsRow(
+                label = "Local currency",
+                value = pricingCurrency.name,
+                trailing = { GeckoIcon(GeckoSymbol.CHEVRON_RIGHT, TextSecondary, size = 20.dp) },
+                onClick = { showCurrencySheet = true },
+            )
+            HorizontalDivider(color = BorderSubtle)
+            SettingsRow(
                 label = "Default request expiry",
                 value = SettingsModel.formatExpiry(defaultExpirySeconds),
                 trailing = { GeckoIcon(GeckoSymbol.CHEVRON_RIGHT, TextSecondary, size = 20.dp) },
@@ -120,10 +130,7 @@ fun SettingsScreen(
             }
         }
 
-        // DISPLAY
-        SettingsSection("DISPLAY") {
-            SettingsRow(label = "Currency", value = SettingsModel.CURRENCY_LABEL)
-        }
+        // DISPLAY: removed in 002 (the fiat currency lives in PAYMENTS > Local currency).
 
         // ABOUT
         SettingsSection("ABOUT") {
@@ -164,6 +171,15 @@ fun SettingsScreen(
                 onSelectNetwork(chosen)
             },
             onDismiss = { showNetworkSheet = false },
+        )
+    }
+
+    // Feature 002: pricing currency picker
+    if (showCurrencySheet) {
+        PricingCurrencySheet(
+            current = pricingCurrency,
+            onSave = { c -> showCurrencySheet = false; onSelectPricingCurrency(c) },
+            onDismiss = { showCurrencySheet = false },
         )
     }
 
@@ -421,6 +437,71 @@ private fun ExpiryPickerSheet(
             TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth().height(48.dp)) {
                 Text("Cancel", color = TextSecondary, fontSize = 14.sp)
             }
+        }
+    }
+}
+
+/** Feature 002: pick the currency the merchant types prices in. USDC = no conversion. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PricingCurrencySheet(
+    current: FiatPricing.Currency,
+    onSave: (FiatPricing.Currency) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var chosen by remember(current) { mutableStateOf(current) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceCard,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+    ) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 24.dp).padding(bottom = 24.dp)) {
+            Text("Local currency", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Used to price requests (switch on Receive) and to show the value of payments. GeckoTap converts with the CoinGecko USDC price. You always receive the USDC shown.",
+                color = TextSecondary, fontSize = 13.sp, lineHeight = 18.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FiatPricing.Currency.FIATS.forEach { c ->
+                    val selected = chosen == c
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(role = Role.RadioButton) { chosen = c },
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceElevated,
+                        border = BorderStroke(1.dp, if (selected) GeckoGreen else BorderSubtle),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column {
+                                Text(c.name, color = TextPrimary, fontSize = 15.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                                Text(c.label, color = TextSecondary, fontSize = 12.sp)
+                            }
+                            GeckoIcon(
+                                symbol = if (selected) GeckoSymbol.RADIO_BUTTON_CHECKED else GeckoSymbol.RADIO_BUTTON_UNCHECKED,
+                                tint = if (selected) GeckoGreen else TextDisabled,
+                                size = 22.dp,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Button(
+                onClick = { onSave(chosen) },
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = RoundedCornerShape(28.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = GeckoGreen, contentColor = GeckoOnGreen),
+            ) { Text("Save", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
     }
 }

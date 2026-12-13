@@ -163,6 +163,10 @@ fun ReceiptScreen(
                     fontSize = 36.sp,
                     fontWeight = FontWeight.Bold,
                 )
+                inv.fiat?.let { f ->
+                    Text(FiatPricing.priceText(f), color = GeckoGreen, style = TabularFigureStyle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    Text(FiatPricing.rateText(f), color = TextSecondary, fontSize = 11.sp, textAlign = TextAlign.Center)
+                }
             }
 
             // W45 Flagged notice
@@ -431,7 +435,7 @@ private fun shareReceiptPng(context: Context, bmp: Bitmap) {
     val dir = File(context.cacheDir, "shared").apply { mkdirs() }
     val out = File(dir, "geckotap_receipt.png")
     FileOutputStream(out).use { fos -> bmp.compress(Bitmap.CompressFormat.PNG, 100, fos) }
-    val uri = FileProvider.getUriForFile(context, "fun.geckotap.app.fileprovider", out)
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
     val intent = Intent(Intent.ACTION_SEND)
         .setType("image/png")
         .putExtra(Intent.EXTRA_STREAM, uri)

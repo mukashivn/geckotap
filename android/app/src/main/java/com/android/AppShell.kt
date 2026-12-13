@@ -139,6 +139,8 @@ fun RootTopBar(
     walletAddress: String?,
     onWalletChipClick: () -> Unit,
     onAddressCopied: (() -> Unit)? = null,
+    /** When set, tapping the connected-address chip calls this (Receive: address sheet) instead of copying. */
+    onAddressChipClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -171,9 +173,11 @@ fun RootTopBar(
                     color = SurfaceCard,
                     border = BorderStroke(1.dp, BorderSubtle),
                     modifier = Modifier.clip(CircleShape).clickable(role = Role.Button) {
-                        copyAddressToClipboard(context, walletAddress)
-                        showCopied = true
-                        onAddressCopied?.invoke()
+                        if (onAddressChipClick != null) onAddressChipClick() else {
+                            copyAddressToClipboard(context, walletAddress)
+                            showCopied = true
+                            onAddressCopied?.invoke()
+                        }
                     },
                 ) {
                     Row(
@@ -189,7 +193,7 @@ fun RootTopBar(
                             fontWeight = FontWeight.Medium,
                         )
                         GeckoIcon(
-                            symbol = if (showCopied) GeckoSymbol.CHECK else GeckoSymbol.CONTENT_COPY,
+                            symbol = if (showCopied) GeckoSymbol.CHECK else if (onAddressChipClick != null) GeckoSymbol.EXPAND_MORE else GeckoSymbol.CONTENT_COPY,
                             tint = if (showCopied) GeckoGreen else TextSecondary,
                             size = 14.dp,
                         )
