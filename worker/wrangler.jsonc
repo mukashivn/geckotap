@@ -6,9 +6,8 @@
   // Local dev reads them from .dev.vars (git-ignored).
   "vars": {
     "ALLOWED_NETWORKS": "devnet,mainnet",
-    "SWAP_ENABLED": "1",
-    // Mainnet invoice cap in USDC atomic units (10 USDC) so public tests stay cheap. Unset = no cap.
-    "MAX_MAINNET_AMOUNT_ATOMIC": "10000000"
+    "SWAP_ENABLED": "1"
+    // Optional mainnet invoice cap: MAX_MAINNET_AMOUNT_ATOMIC (USDC atomic units). Unset = no cap (product max 1,000,000 USDC).
   },
   "d1_databases": [
     {

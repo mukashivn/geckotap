@@ -90,11 +90,11 @@ Boundary, stated plainly: CoinGecko prices are estimates. The amount actually de
 
 1. Download `geckotap-v1.1.apk` from the [release](https://github.com/mukashivn/geckotap/releases/tag/v1.1) and install it (allow unknown sources). Android 8.0 (API 26) or newer.
 2. Open GeckoTap, finish onboarding, choose **Connect wallet**, approve in your wallet (Phantom, or a Seeker wallet).
-3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet invoices are capped at 10 USDC. For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
+3. **Wallet** tab shows your balances. The default network is **Mainnet (real funds)**. Mainnet is the recommended way to see the point of the app: pay in USDT, SOL, JUP or BONK and the merchant still receives exact USDC through a Jupiter swap, with CoinGecko data ranking the options. Mainnet uses real funds: start with a small amount (minimum 0.01 USDC). For a no-cost test, switch to Devnet in Settings (direct USDC only, no swap) and pay with Phantom set to Devnet. Fake Wallet can connect but cannot complete a payment (see above).
 4. To pay without a second phone: **Receive** creates an invoice with a QR. Tap **Use a different address** and enter a second wallet address you own (for example another Phantom account), because paying an invoice from the same wallet it pays into is a self-transfer and not a valid test (the merchant balance does not change, so the Worker cannot verify it as paid). Use **Share link** to put the `solana:` payment link somewhere you can copy it, then **Scan > Paste payment link** on the same phone. With two phones, scan the QR with the camera. A `solana:` link opened from another app also opens GeckoTap.
 5. Pick a payment option, check the review, approve in the wallet.
 
-The Worker caps mainnet invoices at **10 USDC**, so a test costs cents. Try the local currency: in Receive tap the currency side of the switch, enter for example 0.10 EUR, and compare the EUR and USDC values on both phones.
+Mainnet invoices have no low cap (minimum 0.01 USDC, maximum 1,000,000 USDC), so test with a small amount, for example 0.10 EUR, which costs cents. Try the local currency: in Receive tap the currency side of the switch, enter the amount, and compare the EUR and USDC values on both phones.
 
 ## Build from source
 
@@ -152,6 +152,6 @@ The whole project was built during the hackathon window: first commit 7 Dec 2026
 
 ## Status and limits
 
-- Mainnet and Devnet both work. Mainnet invoices are capped at 10 USDC on the deployed Worker.
+- Mainnet and Devnet both work. Invoices range from 0.01 to 1,000,000 USDC. An optional lower mainnet cap can be set with `MAX_MAINNET_AMOUNT_ATOMIC`; it is not set on the deployed Worker.
 - Swap inputs: SOL, USDT, JUP, BONK. Output is always USDC.
 - Not built: push notifications for paid invoices (optional in the plan), fiat pricing over NFC, a dApp Store listing.
